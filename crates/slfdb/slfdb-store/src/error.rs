@@ -55,7 +55,7 @@ pub(crate) fn map_storage_error(err: redb::StorageError) -> StoreError {
         }
         _ => {
             let msg = err.to_string();
-            if msg.contains("ENOSPC") || msg.contains("StorageFull") || msg.contains("storage full") {
+            if msg.contains("ENOSPC") || msg.contains("StorageFull") || msg.contains("storage full") || msg.contains("Allocation failed") || msg.contains("OutOfSpace") {
                 StoreError::StorageFull(msg)
             } else {
                 StoreError::Storage(msg)
