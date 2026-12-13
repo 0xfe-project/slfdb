@@ -16,4 +16,5 @@ tracing = "0.1"
 zstd = { version = "0.14", features = ["rust-backend"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 y-octo = "0.5"

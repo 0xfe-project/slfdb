@@ -19,6 +19,16 @@ pub trait RawStorageBackend: Debug + Send + Sync + 'static {
     }
 }
 
+impl<B: RawStorageBackend> RawStorageBackend for Arc<B> {
+    fn len(&self) -> io::Result<u64> { (**self).len() }
+    fn is_empty(&self) -> io::Result<bool> { (**self).is_empty() }
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> { (**self).read(offset, out) }
+    fn set_len(&self, len: u64) -> io::Result<()> { (**self).set_len(len) }
+    fn sync_data(&self) -> io::Result<()> { (**self).sync_data() }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> { (**self).write(offset, data) }
+    fn close(&self) -> io::Result<()> { (**self).close() }
+}
+
 #[derive(Debug)]
 pub(crate) struct RedbBackendAdapter<B: RawStorageBackend>(pub(crate) B);
 

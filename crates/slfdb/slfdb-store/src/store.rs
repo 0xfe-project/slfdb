@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
@@ -10,7 +10,7 @@ use slfdb_core::{
     MvRegisterState, PeerId, RecordMeta, RecordValue, StoredRecord, ValueOrTombstone,
     merge_doc_updates, merge_lww, merge_mv_register,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::backend::{QuotaStorageBackend, RawStorageBackend, RedbBackendAdapter};
 use crate::codec::{decode_record, encode_record, record_fingerprint};
@@ -490,14 +490,26 @@ impl<P: PeerId> Drop for WriterHandle<P> {
     }
 }
 
+type DbReopener = Arc<dyn Fn() -> Result<Database, StoreError> + Send + Sync>;
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Local-first KV store wrapping redb behind a single-writer Actor + lock-free snapshot reads.
 pub struct KvStore<P: PeerId> {
-    db: Arc<Database>,
+    db: Arc<RwLock<Arc<Database>>>,
     clock: Arc<HlcClock<P>>,
     memo: Arc<RwLock<BTreeMap<Key, StoredRecord<P>>>>,
     writer: Arc<WriterHandle<P>>,
     listeners: Arc<RwLock<Vec<ChangeListener<P>>>>,
     stats: Arc<WriterStatsInner>,
+    in_flight: Arc<AtomicUsize>,
+    write_started: Arc<Notify>,
 }
 
 impl<P: PeerId> Clone for KvStore<P> {
@@ -509,14 +521,18 @@ impl<P: PeerId> Clone for KvStore<P> {
             writer: Arc::clone(&self.writer),
             listeners: Arc::clone(&self.listeners),
             stats: Arc::clone(&self.stats),
+            in_flight: Arc::clone(&self.in_flight),
+            write_started: Arc::clone(&self.write_started),
         }
     }
 }
 
 impl<P: PeerId> KvStore<P> {
     pub fn open_file(path: impl AsRef<Path>, clock: Arc<HlcClock<P>>) -> Result<Self, StoreError> {
-        let db = Database::create(path).map_err(map_db_error)?;
-        Self::from_database(db, clock)
+        let path_buf = path.as_ref().to_path_buf();
+        let db = Database::create(&path_buf).map_err(map_db_error)?;
+        let reopener: DbReopener = Arc::new(move || Database::create(&path_buf).map_err(map_db_error));
+        Self::from_database_with_reopener(db, Some(reopener), clock, DEFAULT_MAX_BATCH_SIZE)
     }
 
     pub fn open_in_memory(clock: Arc<HlcClock<P>>) -> Result<Self, StoreError> {
@@ -527,18 +543,21 @@ impl<P: PeerId> KvStore<P> {
         backend: B,
         clock: Arc<HlcClock<P>>,
     ) -> Result<Self, StoreError> {
+        let shared = Arc::new(backend);
         let db = Database::builder()
-            .create_with_backend(RedbBackendAdapter(backend))
+            .create_with_backend(RedbBackendAdapter(Arc::clone(&shared)))
             .map_err(map_db_error)?;
-        Self::from_database(db, clock)
+        let reopener: DbReopener = Arc::new(move || {
+            Database::builder()
+                .create_with_backend(RedbBackendAdapter(Arc::clone(&shared)))
+                .map_err(map_db_error)
+        });
+        Self::from_database_with_reopener(db, Some(reopener), clock, DEFAULT_MAX_BATCH_SIZE)
     }
 
-    fn from_database(db: Database, clock: Arc<HlcClock<P>>) -> Result<Self, StoreError> {
-        Self::from_database_with_batch_limit(db, clock, DEFAULT_MAX_BATCH_SIZE)
-    }
-
-    fn from_database_with_batch_limit(
+    fn from_database_with_reopener(
         db: Database,
+        reopener: Option<DbReopener>,
         clock: Arc<HlcClock<P>>,
         max_batch_size: usize,
     ) -> Result<Self, StoreError> {
@@ -557,10 +576,12 @@ impl<P: PeerId> KvStore<P> {
             wtxn.commit().map_err(map_commit_error)?;
         }
 
-        let db = Arc::new(db);
+        let db = Arc::new(RwLock::new(Arc::new(db)));
         let memo = Arc::new(RwLock::new(BTreeMap::new()));
         let listeners: Arc<RwLock<Vec<ChangeListener<P>>>> = Arc::new(RwLock::new(Vec::new()));
         let stats = Arc::new(WriterStatsInner::default());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let write_started = Arc::new(Notify::new());
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriteCmd<P>>(1024);
 
         let actor_db = Arc::clone(&db);
@@ -589,6 +610,7 @@ impl<P: PeerId> KvStore<P> {
                 let _exit_guard = ThreadExitGuard(actor_exited);
 
                 let mut batch = Vec::with_capacity(max_batch_size);
+                let mut needs_reopen = false;
                 while let Some(first_cmd) = writer_rx.blocking_recv() {
                     batch.clear();
                     batch.push(first_cmd);
@@ -601,6 +623,8 @@ impl<P: PeerId> KvStore<P> {
                     }
                     execute_batch(
                         &actor_db,
+                        reopener.as_ref(),
+                        &mut needs_reopen,
                         &actor_clock,
                         &actor_memo,
                         &actor_listeners,
@@ -625,11 +649,27 @@ impl<P: PeerId> KvStore<P> {
             writer,
             listeners,
             stats,
+            in_flight,
+            write_started,
         })
     }
 
     fn writer_tx(&self) -> Result<&mpsc::Sender<WriteCmd<P>>, StoreError> {
         self.writer.tx.as_ref().ok_or(StoreError::ActorClosed)
+    }
+
+    pub fn in_flight_writes(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_write_started(&self) {
+        self.write_started.notified().await;
+    }
+
+    fn track_in_flight(&self) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.write_started.notify_one();
+        InFlightGuard(Arc::clone(&self.in_flight))
     }
 
     pub fn writer_stats(&self) -> WriterStats {
@@ -658,7 +698,8 @@ impl<P: PeerId> KvStore<P> {
 
     /// Lock-free snapshot read transaction.
     pub fn begin_read(&self) -> Result<ReadTxn<P>, StoreError> {
-        let read_txn = self.db.begin_read().map_err(map_txn_error)?;
+        let db = Arc::clone(&self.db.read().expect("db lock poisoned"));
+        let read_txn = db.begin_read().map_err(map_txn_error)?;
         let memo_snapshot = self.memo.read().expect("memo lock poisoned").clone();
         Ok(ReadTxn { read_txn, memo_snapshot })
     }
@@ -781,6 +822,7 @@ impl<P: PeerId> KvStore<P> {
             return Ok(changes);
         }
 
+        let _guard = self.track_in_flight();
         let (tx, rx) = oneshot::channel();
         self.writer_tx()?
             .send(WriteCmd::CommitOptimistic { ops, reply: tx })
@@ -793,6 +835,7 @@ impl<P: PeerId> KvStore<P> {
         &self,
         records: Vec<StoredRecord<P>>,
     ) -> Result<ApplyReport<P>, StoreError> {
+        let _guard = self.track_in_flight();
         let (tx, rx) = oneshot::channel();
         self.writer_tx()?
             .send(WriteCmd::ApplyRemoteRecords { records, reply: tx })
@@ -805,6 +848,7 @@ impl<P: PeerId> KvStore<P> {
         &self,
         changeset: &Changeset<P>,
     ) -> Result<Vec<StoreChange<P>>, StoreError> {
+        let _guard = self.track_in_flight();
         let (tx, rx) = oneshot::channel();
         self.writer_tx()?
             .send(WriteCmd::ApplyPessimisticChangeset {
@@ -817,6 +861,7 @@ impl<P: PeerId> KvStore<P> {
     }
 
     pub async fn advance_max_fencing_token(&self, token: u64) -> Result<u64, StoreError> {
+        let _guard = self.track_in_flight();
         let (tx, rx) = oneshot::channel();
         self.writer_tx()?
             .send(WriteCmd::UpdateMaxFencingToken { token, reply: tx })
@@ -962,16 +1007,36 @@ fn fail_cmd_with_storage<P: PeerId>(cmd: WriteCmd<P>, err: &StoreError) {
 }
 
 fn execute_batch<P: PeerId>(
-    db: &Database,
+    db_slot: &Arc<RwLock<Arc<Database>>>,
+    reopener: Option<&DbReopener>,
+    needs_reopen: &mut bool,
     clock: &HlcClock<P>,
     memo: &Arc<RwLock<BTreeMap<Key, StoredRecord<P>>>>,
     listeners: &Arc<RwLock<Vec<ChangeListener<P>>>>,
     stats: &WriterStatsInner,
     batch: &mut Vec<WriteCmd<P>>,
 ) {
+    if *needs_reopen {
+        if let Some(reopen) = reopener {
+            match reopen() {
+                Ok(fresh) => {
+                    *db_slot.write().expect("db lock poisoned") = Arc::new(fresh);
+                    *needs_reopen = false;
+                }
+                Err(storage_err) => {
+                    for cmd in batch.drain(..) {
+                        fail_cmd_with_storage(cmd, &storage_err);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    let db = Arc::clone(&db_slot.read().expect("db lock poisoned"));
     let wtxn = match db.begin_write().map_err(map_txn_error) {
         Ok(t) => t,
         Err(storage_err) => {
+            *needs_reopen = true;
             for cmd in batch.drain(..) {
                 fail_cmd_with_storage(cmd, &storage_err);
             }
@@ -1191,6 +1256,7 @@ fn execute_batch<P: PeerId>(
     if let Some(se) = batch_storage_err {
         // Drop wtxn without committing => full atomic rollback, no memo updates, no listeners.
         drop(wtxn);
+        *needs_reopen = true;
         for cmd in batch.drain(..) {
             fail_cmd_with_storage(cmd, &se);
         }
@@ -1203,6 +1269,7 @@ fn execute_batch<P: PeerId>(
     if any_disk_writes {
         if let Err(commit_err) = wtxn.commit().map_err(map_commit_error) {
             // Full rollback on commit error (e.g. ENOSPC): no memo updates, no listeners.
+            *needs_reopen = true;
             for sr in staged_replies {
                 sr.fail_with_storage(&commit_err);
             }
