@@ -61,7 +61,7 @@ async fn run_matrix_scenario<P: SimPeer>(
             .await;
 
             let doc_upd = make_yocto_doc_update(
-                ((i * 10 + round + 1) as u64),
+                (i * 10 + round + 1) as u64,
                 &format!("d{i}_{round} "),
                 Some((&format!("k{i}_{round}"), &format!("v{round}"))),
             );

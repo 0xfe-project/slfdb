@@ -13,7 +13,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,19 +152,23 @@ pub const SIM_EPOCH_MS: u64 = 1_704_067_200_000;
 /// Virtual clock anchored to tokio::time::Instant::now() (works with tokio::time::pause()).
 #[derive(Debug)]
 pub struct SimClock {
+    rt_handle: tokio::runtime::Handle,
     origin: tokio::time::Instant,
     base_ms: u64,
 }
 
 impl SimClock {
     pub fn new() -> Arc<Self> {
+        let rt_handle = tokio::runtime::Handle::current();
         Arc::new(Self {
+            rt_handle,
             origin: tokio::time::Instant::now(),
             base_ms: SIM_EPOCH_MS,
         })
     }
 
     pub fn elapsed_ms(&self) -> u64 {
+        let _guard = self.rt_handle.enter();
         tokio::time::Instant::now()
             .saturating_duration_since(self.origin)
             .as_millis() as u64
@@ -487,10 +491,10 @@ struct NodeNetState<P: PeerId> {
 struct SimNetworkInner<P: PeerId> {
     clock: Arc<SimClock>,
     faults_enabled: AtomicBool,
-    nodes: Mutex<HashMap<P, NodeNetState<P>>>,
-    partitions: Mutex<HashSet<(P, P)>>,
-    link_ready_ms: Mutex<HashMap<(P, P), u64>>,
-    last_deliver_ms: Mutex<HashMap<(P, P), u64>>,
+    nodes: Mutex<BTreeMap<P, NodeNetState<P>>>,
+    partitions: Mutex<BTreeSet<(P, P)>>,
+    link_ready_ms: Mutex<BTreeMap<(P, P), u64>>,
+    last_deliver_ms: Mutex<BTreeMap<(P, P), u64>>,
     rng_delay: Mutex<SimRng>,
     rng_drop: Mutex<SimRng>,
     rng_flap: Mutex<SimRng>,
@@ -517,10 +521,10 @@ impl<P: PeerId> SimNetwork<P> {
             inner: Arc::new(SimNetworkInner {
                 clock,
                 faults_enabled: AtomicBool::new(true),
-                nodes: Mutex::new(HashMap::new()),
-                partitions: Mutex::new(HashSet::new()),
-                link_ready_ms: Mutex::new(HashMap::new()),
-                last_deliver_ms: Mutex::new(HashMap::new()),
+                nodes: Mutex::new(BTreeMap::new()),
+                partitions: Mutex::new(BTreeSet::new()),
+                link_ready_ms: Mutex::new(BTreeMap::new()),
+                last_deliver_ms: Mutex::new(BTreeMap::new()),
                 rng_delay: Mutex::new(seed.stream("net_delay")),
                 rng_drop: Mutex::new(seed.stream("net_drop")),
                 rng_flap: Mutex::new(seed.stream("net_flap")),
@@ -1195,7 +1199,7 @@ impl<P: SimPeer> SimCluster<P> {
         }
 
         // Invariant 3: Pessimistic no-fork & monotonic fencing_token
-        let mut seen_tokens: HashMap<u64, &Changeset<P>> = HashMap::new();
+        let mut seen_tokens: BTreeMap<u64, &Changeset<P>> = BTreeMap::new();
         for cs in &self.committed_changesets {
             if let Some(prev) = seen_tokens.get(&cs.fencing_token) {
                 if prev.ops != cs.ops || prev.proposer != cs.proposer {
