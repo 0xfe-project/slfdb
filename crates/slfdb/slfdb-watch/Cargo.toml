@@ -1,0 +1,12 @@
+[package]
+name = "slfdb-watch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slfdb-core = { path = "../slfdb-core" }
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

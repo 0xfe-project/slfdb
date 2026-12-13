@@ -1,0 +1,16 @@
+[package]
+name = "slfdb-sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slfdb-core = { path = "../slfdb-core" }
+slfdb-store = { path = "../slfdb-store" }
+slfdb-watch = { path = "../slfdb-watch" }
+blake3 = "1.8"
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+zstd = { version = "0.14", features = ["rust-backend"] }

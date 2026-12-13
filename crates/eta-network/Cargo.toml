@@ -1,0 +1,11 @@
+[package]
+name = "eta-network"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slfdb-core = { path = "../slfdb/slfdb-core" }
+slfdb-store = { path = "../slfdb/slfdb-store" }
+slfdb-sync = { path = "../slfdb/slfdb-sync" }
+slfdb-watch = { path = "../slfdb/slfdb-watch" }
+slfdb-net-iroh = { path = "../slfdb/slfdb-net-iroh" }

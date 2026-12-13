@@ -1,0 +1,17 @@
+[package]
+name = "slfdb-net-iroh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slfdb-core = { path = "../slfdb-core" }
+slfdb-sync = { path = "../slfdb-sync" }
+iroh = "1.7"
+postcard = { version = "1", features = ["alloc"] }
+thiserror = "2.0"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+slfdb-store = { path = "../slfdb-store" }
+slfdb-watch = { path = "../slfdb-watch" }

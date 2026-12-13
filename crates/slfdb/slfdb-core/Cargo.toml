@@ -1,0 +1,12 @@
+[package]
+name = "slfdb-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3 = "1.8"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tracing = "0.1"
+uhlc = "0.9"
+y-octo = "0.5"
