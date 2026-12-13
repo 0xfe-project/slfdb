@@ -45,7 +45,7 @@ impl From<EndpointId> for IrohPeerId {
 
 impl PeerId for IrohPeerId {
     fn as_canonical_bytes(&self) -> &[u8] {
-        [invalid URL]_bytes()
+        self.0.as_bytes()
     }
 
     fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PeerIdDecodeError> {
@@ -54,7 +54,7 @@ impl PeerId for IrohPeerId {
             actual: bytes.len(),
         })?;
         let id = EndpointId::from_bytes(&arr)
-            .map_err(|e| PeerIdDecodeError::InvalidEncoding([invalid URL]_string()))?;
+            .map_err(|e| PeerIdDecodeError::InvalidEncoding(e.to_string()))?;
         Ok(Self(id))
     }
 }
@@ -77,13 +77,13 @@ impl IrohTransport {
             .alpns(vec![SLFDB_ALPN.to_vec()])
             .bind()
             .await
-            .map_err(|e| IrohNetError::Bind([invalid URL]_string()))?;
+            .map_err(|e| IrohNetError::Bind(e.to_string()))?;
         Ok(Self::from_endpoint(endpoint))
     }
 
     /// Wrap an already-bound `iroh::Endpoint`.
     pub fn from_endpoint(endpoint: Endpoint) -> Arc<Self> {
-        let local_peer = IrohPeerId([invalid URL]());
+        let local_peer = IrohPeerId(endpoint.id());
         let (inbox_tx, inbox_rx) = mpsc::channel(2048);
         let transport = Arc::new(Self {
             endpoint,
@@ -108,7 +108,7 @@ impl IrohTransport {
 
     /// Register a peer's addressing info so outbound connections can dial it.
     pub fn register_peer(&self, addr: EndpointAddr) -> IrohPeerId {
-        let peer = IrohPeerId([invalid URL]);
+        let peer = IrohPeerId(addr.id);
         self.known_addrs
             .write()
             .expect("known_addrs lock poisoned")
@@ -123,13 +123,13 @@ impl IrohTransport {
             .endpoint
             .connect(addr, SLFDB_ALPN)
             .await
-            .map_err(|e| IrohNetError::Connect([invalid URL]_string()))?;
+            .map_err(|e| IrohNetError::Connect(e.to_string()))?;
         self.register_connection(peer, conn).await;
         Ok(peer)
     }
 
     pub async fn close(&self) {
-        [invalid URL]_peers
+        self.online_peers
             .write()
             .expect("online_peers lock poisoned")
             .clear();
@@ -159,20 +159,20 @@ impl IrohTransport {
 
     async fn register_connection(&self, peer: IrohPeerId, conn: Connection) {
         self.connections.lock().await.insert(peer, conn.clone());
-        [invalid URL]_peers
+        self.online_peers
             .write()
             .expect("online_peers lock poisoned")
             .insert(peer);
 
         let inbox_tx = self.inbox_tx.clone();
-        let online_peers = Arc::clone(&[invalid URL]_peers);
+        let online_peers = Arc::clone(&self.online_peers);
         let connections = Arc::clone(&self.connections);
 
         tokio::spawn(async move {
             loop {
                 match conn.accept_uni().await {
                     Ok(mut recv) => {
-                        if let Ok(bytes) = [invalid URL]_to_end(MAX_WIRE_FRAME_BYTES).await {
+                        if let Ok(bytes) = recv.read_to_end(MAX_WIRE_FRAME_BYTES).await {
                             if let Ok(frame) = postcard::from_bytes::<WireFrame>(&bytes) {
                                 if inbox_tx.send((peer, frame)).await.is_err() {
                                     break;
@@ -206,7 +206,7 @@ impl IrohTransport {
             .endpoint
             .connect(addr, SLFDB_ALPN)
             .await
-            .map_err(|e| SyncError::Transport([invalid URL]_string()))?;
+            .map_err(|e| SyncError::Transport(e.to_string()))?;
         self.register_connection(*peer, conn.clone()).await;
         Ok(conn)
     }
@@ -219,17 +219,17 @@ impl Transport<IrohPeerId> for IrohTransport {
 
     async fn send_frame(&self, to: &IrohPeerId, frame: WireFrame) -> Result<(), SyncError> {
         let payload = postcard::to_allocvec(&frame)
-            .map_err(|e| SyncError::InvalidFrame([invalid URL]_string()))?;
+            .map_err(|e| SyncError::InvalidFrame(e.to_string()))?;
         let conn = self.get_or_connect(to).await?;
         let mut send = conn
             .open_uni()
             .await
-            .map_err(|e| SyncError::Transport([invalid URL]_string()))?;
+            .map_err(|e| SyncError::Transport(e.to_string()))?;
         send.write_all(&payload)
             .await
-            .map_err(|e| SyncError::Transport([invalid URL]_string()))?;
+            .map_err(|e| SyncError::Transport(e.to_string()))?;
         send.finish()
-            .map_err(|e| SyncError::Transport([invalid URL]_string()))?;
+            .map_err(|e| SyncError::Transport(e.to_string()))?;
         Ok(())
     }
 
@@ -241,7 +241,7 @@ impl Transport<IrohPeerId> for IrohTransport {
 
 impl PeerPresence<IrohPeerId> for IrohTransport {
     fn online_peers(&self) -> Vec<IrohPeerId> {
-        [invalid URL]_peers
+        self.online_peers
             .read()
             .expect("online_peers lock poisoned")
             .iter()
@@ -250,7 +250,7 @@ impl PeerPresence<IrohPeerId> for IrohTransport {
     }
 
     fn is_peer_online(&self, peer: &IrohPeerId) -> bool {
-        [invalid URL]_peers
+        self.online_peers
             .read()
             .expect("online_peers lock poisoned")
             .contains(peer)
