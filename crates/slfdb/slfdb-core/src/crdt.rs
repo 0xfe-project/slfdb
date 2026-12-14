@@ -4,8 +4,14 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::HlcTimestamp;
+use crate::error::CodecError;
 use crate::key::Key;
 use crate::peer::{PeerId, compare_peer_canonical};
+
+/// Default maximum concurrent siblings allowed in an MV-Register.
+pub const DEFAULT_MAX_MV_SIBLINGS: usize = 64;
+/// Default maximum peer entries allowed in an MV-Register VersionVector.
+pub const DEFAULT_MAX_VV_ENTRIES: usize = 4096;
 
 /// Built-in merge policy for `crdt:` keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -132,6 +138,39 @@ impl<P: PeerId> MvRegisterState<P> {
         self.siblings.dedup_by(|a, b| {
             a.author_id == b.author_id && a.version == b.version && a.hlc == b.hlc
         });
+    }
+
+    /// Validate that sibling count and version vector cardinality do not exceed configured bounds.
+    pub fn validate_bounds(
+        &self,
+        max_siblings: usize,
+        max_vv_entries: usize,
+    ) -> Result<(), CodecError> {
+        if self.siblings.len() > max_siblings {
+            return Err(CodecError::InvalidFrame(format!(
+                "MV-Register sibling count {} exceeds limit {}",
+                self.siblings.len(),
+                max_siblings
+            )));
+        }
+        if self.context.clocks.len() > max_vv_entries {
+            return Err(CodecError::InvalidFrame(format!(
+                "MV-Register version vector entries {} exceeds limit {}",
+                self.context.clocks.len(),
+                max_vv_entries
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deterministically prune excess siblings to at most `max_siblings`, retaining the highest
+    /// `(hlc, canonical_author, version)` siblings so all replicas converge identically.
+    pub fn enforce_sibling_limit(&mut self, max_siblings: usize) {
+        self.canonicalize();
+        if max_siblings > 0 && self.siblings.len() > max_siblings {
+            let excess = self.siblings.len() - max_siblings;
+            self.siblings.drain(0..excess);
+        }
     }
 }
 

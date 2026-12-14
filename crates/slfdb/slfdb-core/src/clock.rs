@@ -128,14 +128,39 @@ impl<P: PeerId> HlcClock<P> {
         time_source: Arc<dyn TimeSource>,
         max_future_drift: Duration,
     ) -> Self {
+        Self::with_initial_hlc(peer_id, time_source, max_future_drift, HlcTimestamp::ZERO)
+    }
+
+    /// Construct an HLC clock pre-seeded with a persisted monotonic HLC watermark.
+    pub fn with_initial_hlc(
+        peer_id: P,
+        time_source: Arc<dyn TimeSource>,
+        max_future_drift: Duration,
+        initial_hlc: HlcTimestamp,
+    ) -> Self {
         let uhlc_id = peer_to_uhlc_id(&peer_id);
         Self {
             peer_id,
             uhlc_id,
             time_source,
             max_future_drift,
-            last_ntp64: Mutex::new(0),
+            last_ntp64: Mutex::new(initial_hlc.ntp64),
         }
+    }
+
+    /// Monotonically advance the internal HLC watermark (e.g., on restart recovery from disk).
+    pub fn seed_watermark(&self, watermark: HlcTimestamp) -> HlcTimestamp {
+        let mut last = self.last_ntp64.lock().unwrap_or_else(|e| e.into_inner());
+        if watermark.ntp64 > *last {
+            *last = watermark.ntp64;
+        }
+        HlcTimestamp { ntp64: *last }
+    }
+
+    /// Read the highest HLC timestamp generated or observed by this clock.
+    pub fn last_hlc(&self) -> HlcTimestamp {
+        let last = self.last_ntp64.lock().unwrap_or_else(|e| e.into_inner());
+        HlcTimestamp { ntp64: *last }
     }
 
     pub fn peer_id(&self) -> &P {
@@ -161,7 +186,7 @@ impl<P: PeerId> HlcClock<P> {
     /// Generate a strictly monotonic local HLC timestamp.
     pub fn now(&self) -> HlcTimestamp {
         let phys = NTP64::from(self.time_source.now_duration()).as_u64();
-        let mut last = self.last_ntp64.lock().expect("HlcClock mutex poisoned");
+        let mut last = self.last_ntp64.lock().unwrap_or_else(|e| e.into_inner());
         let next = if phys > *last { phys } else { last.saturating_add(1) };
         *last = next;
         HlcTimestamp { ntp64: next }
@@ -196,7 +221,7 @@ impl<P: PeerId> HlcClock<P> {
     pub fn update_with_remote(&self, incoming: HlcTimestamp) -> Result<HlcTimestamp, ClockError> {
         self.check_future_drift(incoming)?;
         let phys = NTP64::from(self.time_source.now_duration()).as_u64();
-        let mut last = self.last_ntp64.lock().expect("HlcClock mutex poisoned");
+        let mut last = self.last_ntp64.lock().unwrap_or_else(|e| e.into_inner());
         let candidate = phys.max(incoming.ntp64);
         let next = if candidate > *last {
             candidate

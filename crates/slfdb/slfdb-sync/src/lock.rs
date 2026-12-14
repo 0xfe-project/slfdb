@@ -1,10 +1,19 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 
 use slfdb_core::{Changeset, KeyPrefix, KeyPrefixFilter, LockProposal, PeerId};
 use tracing::debug;
 
 use crate::error::SyncError;
 use crate::net::PeerStatus;
+
+/// Default maximum number of committed lock IDs retained for idempotent replay.
+pub const DEFAULT_MAX_COMMITTED_LOCKS: usize = 4096;
+/// Default TTL (ms) for committed lock IDs before eviction (5 minutes).
+pub const DEFAULT_COMMITTED_LOCK_TTL_MS: u64 = 300_000;
+/// Default maximum number of tracked peer statuses.
+pub const DEFAULT_MAX_PEER_STATUSES: usize = 1024;
+/// Default TTL (ms) for inactive peer status entries (1 hour).
+pub const DEFAULT_PEER_STATUS_TTL_MS: u64 = 3_600_000;
 
 /// Active lock lease held by a proposer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,26 +42,55 @@ pub struct VoteDecision {
 pub struct LockCoordinator<P: PeerId> {
     local_peer: P,
     local_status: PeerStatus,
-    peer_statuses: HashMap<P, PeerStatus>,
+    /// Tracked peer statuses with last-updated timestamp (bounded by capacity & TTL).
+    peer_statuses: HashMap<P, (PeerStatus, u64)>,
+    max_peer_statuses: usize,
+    peer_status_ttl_ms: u64,
     /// Highest committed or promised fencing token observed.
     max_committed_token: u64,
     max_seen_token: u64,
     /// Active tentative locks granted on this node keyed by `lock_id`.
     active_locks: HashMap<u64, HeldLock<P>>,
-    /// Lock IDs already committed (for idempotent changeset replay).
-    committed_locks: HashSet<u64>,
+    /// Bounded set of lock IDs already committed (lock_id -> committed_at_ms) for idempotent replay.
+    committed_locks: HashMap<u64, u64>,
+    committed_order: VecDeque<u64>,
+    max_committed_locks: usize,
+    committed_lock_ttl_ms: u64,
 }
 
 impl<P: PeerId> LockCoordinator<P> {
     pub fn new(local_peer: P, initial_fencing_token: u64) -> Self {
+        Self::with_limits(
+            local_peer,
+            initial_fencing_token,
+            DEFAULT_MAX_COMMITTED_LOCKS,
+            DEFAULT_COMMITTED_LOCK_TTL_MS,
+            DEFAULT_MAX_PEER_STATUSES,
+            DEFAULT_PEER_STATUS_TTL_MS,
+        )
+    }
+
+    pub fn with_limits(
+        local_peer: P,
+        initial_fencing_token: u64,
+        max_committed_locks: usize,
+        committed_lock_ttl_ms: u64,
+        max_peer_statuses: usize,
+        peer_status_ttl_ms: u64,
+    ) -> Self {
         Self {
             local_peer,
             local_status: PeerStatus::Online,
             peer_statuses: HashMap::new(),
+            max_peer_statuses: max_peer_statuses.max(1),
+            peer_status_ttl_ms,
             max_committed_token: initial_fencing_token,
             max_seen_token: initial_fencing_token,
             active_locks: HashMap::new(),
-            committed_locks: HashSet::new(),
+            committed_locks: HashMap::new(),
+            committed_order: VecDeque::new(),
+            max_committed_locks: max_committed_locks.max(1),
+            committed_lock_ttl_ms,
         }
     }
 
@@ -68,7 +106,25 @@ impl<P: PeerId> LockCoordinator<P> {
     }
 
     pub fn set_peer_status(&mut self, peer: P, status: PeerStatus) {
-        self.peer_statuses.insert(peer, status);
+        self.set_peer_status_at(peer, status, 0);
+    }
+
+    pub fn set_peer_status_at(&mut self, peer: P, status: PeerStatus, now_ms: u64) {
+        if !self.peer_statuses.contains_key(&peer) && self.peer_statuses.len() >= self.max_peer_statuses {
+            if let Some(oldest_peer) = self
+                .peer_statuses
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(p, _)| p.clone())
+            {
+                self.peer_statuses.remove(&oldest_peer);
+            }
+        }
+        self.peer_statuses.insert(peer, (status, now_ms));
+    }
+
+    pub fn remove_peer_status(&mut self, peer: &P) -> bool {
+        self.peer_statuses.remove(peer).is_some()
     }
 
     pub fn peer_status(&self, peer: &P) -> PeerStatus {
@@ -77,8 +133,16 @@ impl<P: PeerId> LockCoordinator<P> {
         }
         self.peer_statuses
             .get(peer)
-            .copied()
+            .map(|(st, _)| *st)
             .unwrap_or(PeerStatus::Online)
+    }
+
+    pub fn peer_status_count(&self) -> usize {
+        self.peer_statuses.len()
+    }
+
+    pub fn committed_lock_count(&self) -> usize {
+        self.committed_locks.len()
     }
 
     pub fn max_committed_token(&self) -> u64 {
@@ -115,11 +179,49 @@ impl<P: PeerId> LockCoordinator<P> {
         self.active_locks.len()
     }
 
-    /// Purge expired locks as of `now_ms`.
+    /// Remove and return all active locks proposed by the local peer (used during graceful shutdown).
+    pub fn take_local_held_locks(&mut self) -> Vec<LockProposal<P>> {
+        let local_ids: Vec<u64> = self
+            .active_locks
+            .iter()
+            .filter(|(_, h)| h.proposal.proposer == self.local_peer)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut proposals = Vec::with_capacity(local_ids.len());
+        for id in local_ids {
+            if let Some(held) = self.active_locks.remove(&id) {
+                proposals.push(held.proposal);
+            }
+        }
+        proposals
+    }
+
+    /// Purge expired active locks, expired committed lock IDs, and stale peer statuses as of `now_ms`.
     pub fn purge_expired(&mut self, now_ms: u64) -> usize {
-        let before = self.active_locks.len();
+        let before_active = self.active_locks.len();
         self.active_locks.retain(|_, h| h.expires_at_ms > now_ms);
-        before.saturating_sub(self.active_locks.len())
+        let dropped_active = before_active.saturating_sub(self.active_locks.len());
+
+        if self.committed_lock_ttl_ms > 0 {
+            self.committed_locks.retain(|_, ts| {
+                *ts == 0 || now_ms.saturating_sub(*ts) < self.committed_lock_ttl_ms
+            });
+            while let Some(&front) = self.committed_order.front() {
+                if !self.committed_locks.contains_key(&front) {
+                    self.committed_order.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if self.peer_status_ttl_ms > 0 {
+            self.peer_statuses.retain(|_, (_, ts)| {
+                *ts == 0 || now_ms.saturating_sub(*ts) < self.peer_status_ttl_ms
+            });
+        }
+
+        dropped_active
     }
 
     /// Compute online voting peers (excluding `CatchingUp` and `Offline`) and required majority.
@@ -175,7 +277,6 @@ impl<P: PeerId> LockCoordinator<P> {
         let mut to_preempt = Vec::new();
         for (&existing_id, held) in &self.active_locks {
             if existing_id == proposal.lock_id && held.proposal.proposer == proposal.proposer {
-                // Idempotent retry of the exact same proposal.
                 return VoteDecision {
                     granted: true,
                     current_fencing_token: self.max_seen_token,
@@ -183,8 +284,6 @@ impl<P: PeerId> LockCoordinator<P> {
                 };
             }
             if held.proposal.prefix.overlaps(&proposal.prefix) {
-                // Deterministic tie-breaking:
-                // Higher fencing_token wins; if equal fencing_token, higher request_hash wins.
                 let incoming_wins = proposal.fencing_token > held.proposal.fencing_token
                     || (proposal.fencing_token == held.proposal.fencing_token
                         && proposal.request_hash > held.proposal.request_hash);
@@ -234,8 +333,7 @@ impl<P: PeerId> LockCoordinator<P> {
             return Err(SyncError::CatchingUp);
         }
 
-        if self.committed_locks.contains(&changeset.lock_id) {
-            // Idempotent replay of already committed lock.
+        if self.committed_locks.contains_key(&changeset.lock_id) {
             return Ok(());
         }
 
@@ -249,8 +347,6 @@ impl<P: PeerId> LockCoordinator<P> {
             });
         }
 
-        // Check active locks: if an overlapping lock exists with a different lock_id,
-        // reject if the other lock has higher priority or if ours was preempted.
         if let Some(held) = self.active_locks.get(&changeset.lock_id) {
             if held.proposal.proposer != changeset.proposer
                 || held.proposal.fencing_token != changeset.fencing_token
@@ -266,8 +362,6 @@ impl<P: PeerId> LockCoordinator<P> {
             return Ok(());
         }
 
-        // If this node didn't hold the lock (e.g. missed LockVoteReq due to packet loss),
-        // allow commit ONLY if no active overlapping lock conflicts with it.
         for held in self.active_locks.values() {
             if held.proposal.prefix.overlaps(&changeset.prefix) {
                 return Err(SyncError::LockContention {
@@ -280,10 +374,24 @@ impl<P: PeerId> LockCoordinator<P> {
         Ok(())
     }
 
-    /// Mark a lock as committed and release it.
+    /// Mark a lock as committed and release it (without timestamp; bounded by capacity).
     pub fn mark_committed(&mut self, lock_id: u64, fencing_token: u64) {
+        self.mark_committed_at(lock_id, fencing_token, 0);
+    }
+
+    /// Mark a lock as committed at `now_ms` and enforce bounded capacity.
+    pub fn mark_committed_at(&mut self, lock_id: u64, fencing_token: u64, now_ms: u64) {
         self.active_locks.remove(&lock_id);
-        self.committed_locks.insert(lock_id);
+        if self.committed_locks.insert(lock_id, now_ms).is_none() {
+            self.committed_order.push_back(lock_id);
+        }
+        while self.committed_locks.len() > self.max_committed_locks {
+            if let Some(oldest) = self.committed_order.pop_front() {
+                self.committed_locks.remove(&oldest);
+            } else {
+                break;
+            }
+        }
         self.record_committed_token(fencing_token);
     }
 

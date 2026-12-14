@@ -14,8 +14,9 @@ pub use clock::{
     TimeSource,
 };
 pub use crdt::{
-    CrdtPolicy, MergeDecision, MvRegisterState, MvSibling, RecordMeta, RecordValue, StoredRecord,
-    ValueOrTombstone, VersionVector, compare_lww_order, merge_lww, merge_mv_register,
+    CrdtPolicy, DEFAULT_MAX_MV_SIBLINGS, DEFAULT_MAX_VV_ENTRIES, MergeDecision, MvRegisterState,
+    MvSibling, RecordMeta, RecordValue, StoredRecord, ValueOrTombstone, VersionVector,
+    compare_lww_order, merge_lww, merge_mv_register,
 };
 pub use doc::{
     compact_doc_snapshot, diff_doc_update, doc_canonical_fingerprint, encode_doc_state_vector,
@@ -209,5 +210,78 @@ mod tests {
         // Malformed / truncated bytes rejected without panic
         assert!(merge_doc_updates(Some(&m1), &[]).is_err());
         assert!(merge_doc_updates(Some(&m1), &[0xff, 0xff, 0xff]).is_err());
+    }
+
+    #[test]
+    fn doc_canonical_fingerprint_is_deterministic_across_orders_and_deletes() {
+        let d1 = y_octo::Doc::with_client(10);
+        {
+            let mut t = d1.get_or_create_text("body").unwrap();
+            t.insert(0, "hello world").unwrap();
+            t.remove(5, 6).unwrap();
+        }
+        let u1 = d1.encode_update_v1().unwrap();
+
+        let d2 = y_octo::Doc::with_client(20);
+        {
+            let mut t = d2.get_or_create_text("body").unwrap();
+            t.insert(0, "rustacean").unwrap();
+            t.remove(0, 4).unwrap();
+        }
+        let u2 = d2.encode_update_v1().unwrap();
+
+        let (m_ab, _) = merge_doc_updates(Some(&u1), &u2).unwrap();
+        let (m_ba, _) = merge_doc_updates(Some(&u2), &u1).unwrap();
+
+        let fp_ab = doc_canonical_fingerprint(&m_ab);
+        let fp_ba = doc_canonical_fingerprint(&m_ba);
+        assert_eq!(fp_ab, fp_ba, "merged doc fingerprints must match regardless of arrival order");
+        assert_ne!(fp_ab, doc_canonical_fingerprint(&u1));
+        assert_ne!(fp_ab, doc_canonical_fingerprint(&u2));
+    }
+
+    #[test]
+    fn hlc_clock_seeded_watermark_survives_clock_rollback() {
+        let base_ms = 1_700_000_500_000u64;
+        let ts_src = Arc::new(OffsetTimeSource::new(Arc::new(FixedTime(base_ms)), 0));
+        let clock = HlcClock::new(PeerU64::new(1), Arc::clone(&ts_src) as Arc<dyn TimeSource>);
+        let t1 = [invalid URL]();
+
+        // Simulate restart with system clock rolled back 1 hour
+        ts_src.set_offset_ms(-3_600_000);
+        let restarted = HlcClock::with_initial_hlc(
+            PeerU64::new(1),
+            Arc::clone(&ts_src) as Arc<dyn TimeSource>,
+            DEFAULT_MAX_FUTURE_DRIFT,
+            t1,
+        );
+        let t2 = [invalid URL]();
+        assert!(t2 > t1, "restarted clock must remain strictly monotonic above seeded watermark");
+        assert_eq!(restarted.last_hlc(), t2);
+    }
+
+    #[test]
+    fn mv_register_bounds_and_deterministic_pruning() {
+        let mut state = MvRegisterState::<PeerU64>::default();
+        for i in 1..=10u64 {
+            let s = MvRegisterState::single_write(
+                None,
+                PeerU64::new(i),
+                HlcTimestamp::from_unix_ms(1_700_000_000_000 + i * 1000),
+                ValueOrTombstone::Value(vec![i as u8]),
+            );
+            let (merged, _) = merge_mv_register(Some(&state), &s);
+            state = merged;
+        }
+        assert_eq!(state.siblings.len(), 10);
+        assert!(state.validate_bounds(4, 100).is_err());
+        assert!(state.validate_bounds(100, 5).is_err());
+        assert!(state.validate_bounds(10, 10).is_ok());
+
+        state.enforce_sibling_limit(3);
+        assert_eq!(state.siblings.len(), 3);
+        // Retained the 3 newest siblings (peers 8, 9, 10)
+        let kept: Vec<u64> = state.siblings.iter().map(|s| [invalid URL]_id.0).collect();
+        assert_eq!(kept, vec![8, 9, 10]);
     }
 }

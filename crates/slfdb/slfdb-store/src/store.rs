@@ -1,16 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use serde::{Deserialize, Serialize};
 use slfdb_core::{
-    Changeset, ChangesetOp, HlcClock, Key, KeyPrefix, KeyPrefixFilter, MergeDecision,
-    MvRegisterState, PeerId, RecordMeta, RecordValue, StoredRecord, ValueOrTombstone,
+    Changeset, ChangesetOp, DEFAULT_MAX_MV_SIBLINGS, DEFAULT_MAX_VV_ENTRIES, HlcClock,
+    HlcTimestamp, Key, KeyPrefix, KeyPrefixFilter, MergeDecision, MvRegisterState, PeerId,
+    RecordMeta, RecordValue, StoredRecord, ValueOrTombstone, compact_doc_snapshot,
     merge_doc_updates, merge_lww, merge_mv_register,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
+use tracing::{error, warn};
 
 use crate::backend::{QuotaStorageBackend, RawStorageBackend, RedbBackendAdapter};
 use crate::codec::{decode_record, encode_record, record_fingerprint};
@@ -19,8 +22,152 @@ use crate::error::{
 };
 
 const RECORDS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("slfdb_records");
+const FINGERPRINTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("slfdb_fingerprints");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("slfdb_meta");
+
 const MAX_FENCING_KEY: &str = "max_fencing_token";
+const SCHEMA_VERSION_KEY: &str = "schema_version";
+const LAST_HLC_KEY: &str = "last_hlc";
+const TOMBSTONE_GC_WATERMARK_KEY: &str = "tombstone_gc_watermark";
+
+/// Current persistent database schema version.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Default maximum number of queued write commands coalesced into a single redb commit.
+pub const DEFAULT_MAX_BATCH_SIZE: usize = 128;
+/// Default capacity of the single-writer command channel.
+const WRITER_CHANNEL_CAPACITY: usize = 1024;
+
+/// Default maximum number of `memo:` entries retained in memory before LRU eviction.
+pub const DEFAULT_MAX_MEMO_ENTRIES: usize = 10_000;
+/// Default maximum byte length of a single key.
+pub const DEFAULT_MAX_KEY_BYTES: usize = 1024;
+/// Default maximum byte length of a single value or document update (16 MiB).
+pub const DEFAULT_MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum number of operations in a single transaction.
+pub const DEFAULT_MAX_TXN_OPS: usize = 10_000;
+/// Default maximum aggregate byte size of a single transaction (64 MiB).
+pub const DEFAULT_MAX_TXN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Configuration for `KvStore` durability, memory bounds, and safety guardrails.
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    pub max_batch_size: usize,
+    pub max_memo_entries: usize,
+    pub max_key_bytes: usize,
+    pub max_value_bytes: usize,
+    pub max_txn_ops: usize,
+    pub max_txn_bytes: usize,
+    pub max_mv_siblings: usize,
+    pub max_vv_entries: usize,
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_size: DEFAULT_MAX_BATCH_SIZE,
+            max_memo_entries: DEFAULT_MAX_MEMO_ENTRIES,
+            max_key_bytes: DEFAULT_MAX_KEY_BYTES,
+            max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
+            max_txn_ops: DEFAULT_MAX_TXN_OPS,
+            max_txn_bytes: DEFAULT_MAX_TXN_BYTES,
+            max_mv_siblings: DEFAULT_MAX_MV_SIBLINGS,
+            max_vv_entries: DEFAULT_MAX_VV_ENTRIES,
+        }
+    }
+}
+
+impl StoreConfig {
+    fn validate_key_len(&self, key: &Key, metrics: &StoreMetricsInner) -> Result<(), StoreError> {
+        let actual = key.as_bytes().len();
+        if actual > self.max_key_bytes {
+            metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(StoreError::LimitExceeded {
+                kind: "key_bytes",
+                actual,
+                limit: self.max_key_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_value_len(&self, len: usize, metrics: &StoreMetricsInner) -> Result<(), StoreError> {
+        if len > self.max_value_bytes {
+            metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(StoreError::LimitExceeded {
+                kind: "value_bytes",
+                actual: len,
+                limit: self.max_value_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_txn_limits(
+        &self,
+        op_count: usize,
+        total_bytes: usize,
+        metrics: &StoreMetricsInner,
+    ) -> Result<(), StoreError> {
+        if op_count > self.max_txn_ops {
+            metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(StoreError::LimitExceeded {
+                kind: "txn_ops",
+                actual: op_count,
+                limit: self.max_txn_ops,
+            });
+        }
+        if total_bytes > self.max_txn_bytes {
+            metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(StoreError::LimitExceeded {
+                kind: "txn_bytes",
+                actual: total_bytes,
+                limit: self.max_txn_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_record_size<P: PeerId>(
+        &self,
+        rec: &StoredRecord<P>,
+        metrics: &StoreMetricsInner,
+    ) -> Result<usize, StoreError> {
+        self.validate_key_len(&rec.key, metrics)?;
+        let val_len = match &rec.value {
+            RecordValue::Scalar(ValueOrTombstone::Value(v)) => v.len(),
+            RecordValue::Scalar(ValueOrTombstone::Tombstone) => 0,
+            RecordValue::Doc(b) => b.len(),
+            RecordValue::MvRegister(mv) => {
+                if let Err(_) = mv.validate_bounds(self.max_mv_siblings, self.max_vv_entries) {
+                    metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
+                    if mv.siblings.len() > self.max_mv_siblings {
+                        return Err(StoreError::LimitExceeded {
+                            kind: "mv_siblings",
+                            actual: mv.siblings.len(),
+                            limit: self.max_mv_siblings,
+                        });
+                    }
+                    return Err(StoreError::LimitExceeded {
+                        kind: "mv_version_vector",
+                        actual: mv.context.clocks.len(),
+                        limit: self.max_vv_entries,
+                    });
+                }
+                mv.siblings
+                    .iter()
+                    .map(|s| s.value.as_value().map_or(0, |v| v.len()))
+                    .sum()
+            }
+        };
+        self.validate_value_len(val_len, metrics)?;
+        Ok(rec.key.as_bytes().len().saturating_add(val_len))
+    }
+}
+
+/// Opaque handle returned when registering a change listener, used to unregister it later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListenerId(u64);
 
 /// Effective state change emitted strictly after a commit succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +204,78 @@ pub struct ApplyReport<P: PeerId> {
     pub kept_local: usize,
 }
 
+/// Report returned by `gc_tombstones`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TombstoneGcReport {
+    pub scanned: usize,
+    pub removed: usize,
+    pub cutoff_hlc: HlcTimestamp,
+}
+
+/// Report returned by `compact_docs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocCompactReport {
+    pub scanned: usize,
+    pub compacted: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+/// Bounded LRU cache for ephemeral `memo:` keys with ordered prefix scanning.
+struct MemoCache<P: PeerId> {
+    entries: BTreeMap<Key, (StoredRecord<P>, u64)>,
+    lru_order: BTreeMap<u64, Key>,
+    seq: u64,
+    max_entries: usize,
+}
+
+impl<P: PeerId> MemoCache<P> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            lru_order: BTreeMap::new(),
+            seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn insert(&mut self, key: Key, record: StoredRecord<P>) {
+        self.seq = self.seq.saturating_add(1);
+        let new_seq = self.seq;
+        if let Some((_, old_seq)) = self.entries.insert(key.clone(), (record, new_seq)) {
+            self.lru_order.remove(&old_seq);
+        }
+        self.lru_order.insert(new_seq, key);
+        while self.entries.len() > self.max_entries {
+            if let Some((&oldest_seq, oldest_key)) = self.lru_order.iter().next() {
+                let k = oldest_key.clone();
+                self.lru_order.remove(&oldest_seq);
+                self.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get(&self, key: &Key) -> Option<StoredRecord<P>> {
+        self.entries.get(key).map(|(rec, _)| rec.clone())
+    }
+
+    fn scan_prefix(&self, filter: &KeyPrefixFilter) -> Vec<StoredRecord<P>> {
+        let mut out = Vec::new();
+        for (k, (rec, _)) in &self.entries {
+            if filter.matches(k) {
+                out.push(rec.clone());
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 enum OptimisticOp {
     PutCrdtLww { key: Key, value: Vec<u8> },
@@ -67,6 +286,34 @@ enum OptimisticOp {
     DeleteLocal { key: Key },
     PutMemo { key: Key, value: Vec<u8> },
     DeleteMemo { key: Key },
+}
+
+impl OptimisticOp {
+    fn key(&self) -> &Key {
+        match self {
+            OptimisticOp::PutCrdtLww { key, .. }
+            | OptimisticOp::DeleteCrdtLww { key }
+            | OptimisticOp::PutCrdtMv { key, .. }
+            | OptimisticOp::ApplyDocUpdate { key, .. }
+            | OptimisticOp::PutLocal { key, .. }
+            | OptimisticOp::DeleteLocal { key }
+            | OptimisticOp::PutMemo { key, .. }
+            | OptimisticOp::DeleteMemo { key } => key,
+        }
+    }
+
+    fn value_len(&self) -> usize {
+        match self {
+            OptimisticOp::PutCrdtLww { value, .. }
+            | OptimisticOp::PutLocal { value, .. }
+            | OptimisticOp::PutMemo { value, .. } => value.len(),
+            OptimisticOp::ApplyDocUpdate { update, .. } => update.len(),
+            OptimisticOp::PutCrdtMv { value, .. } => value.as_value().map_or(0, |v| v.len()),
+            OptimisticOp::DeleteCrdtLww { .. }
+            | OptimisticOp::DeleteLocal { .. }
+            | OptimisticOp::DeleteMemo { .. } => 0,
+        }
+    }
 }
 
 enum WriteCmd<P: PeerId> {
@@ -86,18 +333,34 @@ enum WriteCmd<P: PeerId> {
         token: u64,
         reply: oneshot::Sender<Result<u64, StoreError>>,
     },
+    GcTombstones {
+        cutoff_hlc: HlcTimestamp,
+        reply: oneshot::Sender<Result<TombstoneGcReport, StoreError>>,
+    },
+    CompactDocs {
+        reply: oneshot::Sender<Result<DocCompactReport, StoreError>>,
+    },
+    CompactStorage {
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    Flush {
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
 }
 
-/// Lock-free snapshot read transaction over both persistent `redb` state and in-memory `memo:` state.
+/// Lock-free snapshot read transaction over persistent `redb` state and zero-clone reference
+/// to in-memory `memo:` state.
 pub struct ReadTxn<P: PeerId> {
     read_txn: redb::ReadTransaction,
-    memo_snapshot: BTreeMap<Key, StoredRecord<P>>,
+    memo: Arc<RwLock<MemoCache<P>>>,
+    metrics: Arc<StoreMetricsInner>,
 }
 
 impl<P: PeerId> ReadTxn<P> {
     pub fn get(&self, key: &Key) -> Result<Option<StoredRecord<P>>, StoreError> {
         if key.is_memory_only() {
-            return Ok(self.memo_snapshot.get(key).cloned());
+            let guard = self.memo.read().unwrap_or_else(|e| e.into_inner());
+            return Ok(guard.get(key));
         }
         let table = match self.read_txn.open_table(RECORDS_TABLE) {
             Ok(t) => t,
@@ -123,15 +386,11 @@ impl<P: PeerId> ReadTxn<P> {
     }
 
     pub fn scan_prefix(&self, filter: &KeyPrefixFilter) -> Result<Vec<StoredRecord<P>>, StoreError> {
-        let mut out = Vec::new();
         if filter.prefix().is_memory_only() {
-            for (k, v) in &self.memo_snapshot {
-                if filter.matches(k) {
-                    out.push(v.clone());
-                }
-            }
-            return Ok(out);
+            let guard = self.memo.read().unwrap_or_else(|e| e.into_inner());
+            return Ok(guard.scan_prefix(filter));
         }
+        let mut out = Vec::new();
         let table = match self.read_txn.open_table(RECORDS_TABLE) {
             Ok(t) => t,
             Err(TableError::TableDoesNotExist(_)) => return Ok(out),
@@ -144,7 +403,13 @@ impl<P: PeerId> ReadTxn<P> {
             if !k_str.starts_with(filter.as_str()) {
                 break;
             }
-            out.push(decode_record(k_str, v_guard.value())?);
+            match decode_record(k_str, v_guard.value()) {
+                Ok(rec) => out.push(rec),
+                Err(e) => {
+                    self.metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                    warn!(key = k_str, error = %e, "skipping corrupt record during scan_prefix");
+                }
+            }
         }
         Ok(out)
     }
@@ -171,25 +436,63 @@ impl<P: PeerId> ReadTxn<P> {
         for item in iter {
             let (k_guard, v_guard) = item.map_err(map_storage_error)?;
             let k_str = k_guard.value();
-            let rec = decode_record(k_str, v_guard.value())?;
-            if rec.key.is_synced() {
-                out.push(rec);
+            match decode_record(k_str, v_guard.value()) {
+                Ok(rec) => {
+                    if rec.key.is_synced() {
+                        out.push(rec);
+                    }
+                }
+                Err(e) => {
+                    self.metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                    warn!(key = k_str, error = %e, "skipping corrupt record during scan_synced_range");
+                }
             }
         }
         Ok(out)
     }
 
+    /// Compute XOR BLAKE3 range fingerprint using precomputed 32-byte fingerprints
+    /// without deserializing full record payloads or reconstructing `y_octo::Doc`.
     pub fn range_fingerprint(
         &self,
         start_inclusive: Option<&str>,
         end_exclusive: Option<&str>,
     ) -> Result<RangeFingerprint, StoreError> {
-        let records = self.scan_synced_range(start_inclusive, end_exclusive)?;
-        let mut fp = RangeFingerprint::default();
-        for rec in &records {
-            fp.xor_in(record_fingerprint(rec));
+        match self.read_txn.open_table(FINGERPRINTS_TABLE) {
+            Ok(fp_table) => {
+                let iter = match (start_inclusive, end_exclusive) {
+                    (Some(s), Some(e)) => fp_table.range(s..e),
+                    (Some(s), None) => fp_table.range(s..),
+                    (None, Some(e)) => fp_table.range(..e),
+                    (None, None) => fp_table.range(..),
+                }
+                .map_err(map_storage_error)?;
+                let mut fp = RangeFingerprint::default();
+                for item in iter {
+                    let (k_guard, v_guard) = item.map_err(map_storage_error)?;
+                    let bytes = v_guard.value();
+                    if bytes.len() == 32 {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(bytes);
+                        fp.xor_in(arr);
+                    } else {
+                        self.metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                        warn!(key = k_guard.value(), len = bytes.len(), "skipping corrupt precomputed fingerprint");
+                    }
+                }
+                Ok(fp)
+            }
+            Err(TableError::TableDoesNotExist(_)) => {
+                // Fallback for legacy databases opened read-only before fingerprint table existed.
+                let records = self.scan_synced_range(start_inclusive, end_exclusive)?;
+                let mut fp = RangeFingerprint::default();
+                for rec in &records {
+                    fp.xor_in(record_fingerprint(rec));
+                }
+                Ok(fp)
+            }
+            Err(e) => Err(map_table_error(e)),
         }
-        Ok(fp)
     }
 
     pub fn synced_keys_in_range(
@@ -197,8 +500,28 @@ impl<P: PeerId> ReadTxn<P> {
         start_inclusive: Option<&str>,
         end_exclusive: Option<&str>,
     ) -> Result<Vec<String>, StoreError> {
-        let records = self.scan_synced_range(start_inclusive, end_exclusive)?;
-        Ok(records.into_iter().map(|r| r.key.as_str().to_string()).collect())
+        match self.read_txn.open_table(FINGERPRINTS_TABLE) {
+            Ok(fp_table) => {
+                let iter = match (start_inclusive, end_exclusive) {
+                    (Some(s), Some(e)) => fp_table.range(s..e),
+                    (Some(s), None) => fp_table.range(s..),
+                    (None, Some(e)) => fp_table.range(..e),
+                    (None, None) => fp_table.range(..),
+                }
+                .map_err(map_storage_error)?;
+                let mut keys = Vec::new();
+                for item in iter {
+                    let (k_guard, _) = item.map_err(map_storage_error)?;
+                    keys.push(k_guard.value().to_string());
+                }
+                Ok(keys)
+            }
+            Err(TableError::TableDoesNotExist(_)) => {
+                let records = self.scan_synced_range(start_inclusive, end_exclusive)?;
+                Ok(records.into_iter().map(|r| r.key.as_str().to_string()).collect())
+            }
+            Err(e) => Err(map_table_error(e)),
+        }
     }
 
     pub fn all_persistent_records(&self) -> Result<Vec<StoredRecord<P>>, StoreError> {
@@ -210,28 +533,74 @@ impl<P: PeerId> ReadTxn<P> {
         };
         for item in table.iter().map_err(map_storage_error)? {
             let (k_guard, v_guard) = item.map_err(map_storage_error)?;
-            out.push(decode_record(k_guard.value(), v_guard.value())?);
+            let k_str = k_guard.value();
+            match decode_record(k_str, v_guard.value()) {
+                Ok(rec) => out.push(rec),
+                Err(e) => {
+                    self.metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                    warn!(key = k_str, error = %e, "skipping corrupt record during all_persistent_records");
+                }
+            }
         }
         Ok(out)
     }
 
     pub fn max_fencing_token(&self) -> Result<u64, StoreError> {
-        let table = match self.read_txn.open_table(META_TABLE) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(0),
-            Err(e) => return Err(map_table_error(e)),
-        };
-        let Some(guard) = table.get(MAX_FENCING_KEY).map_err(map_storage_error)? else {
-            return Ok(0);
-        };
-        let bytes = guard.value();
-        if bytes.len() == 8 {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(bytes);
-            Ok(u64::from_be_bytes(arr))
-        } else {
-            Ok(0)
-        }
+        read_meta_u64(&self.read_txn, MAX_FENCING_KEY)
+    }
+
+    pub fn schema_version(&self) -> Result<Option<u32>, StoreError> {
+        read_meta_u32(&self.read_txn, SCHEMA_VERSION_KEY)
+    }
+
+    pub fn last_hlc(&self) -> Result<HlcTimestamp, StoreError> {
+        Ok(HlcTimestamp {
+            ntp64: read_meta_u64(&self.read_txn, LAST_HLC_KEY)?,
+        })
+    }
+
+    pub fn tombstone_gc_watermark(&self) -> Result<HlcTimestamp, StoreError> {
+        Ok(HlcTimestamp {
+            ntp64: read_meta_u64(&self.read_txn, TOMBSTONE_GC_WATERMARK_KEY)?,
+        })
+    }
+}
+
+fn read_meta_u64(read_txn: &redb::ReadTransaction, key: &str) -> Result<u64, StoreError> {
+    let table = match read_txn.open_table(META_TABLE) {
+        Ok(t) => t,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+        Err(e) => return Err(map_table_error(e)),
+    };
+    let Some(guard) = table.get(key).map_err(map_storage_error)? else {
+        return Ok(0);
+    };
+    let bytes = guard.value();
+    if bytes.len() == 8 {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(bytes);
+        Ok(u64::from_be_bytes(arr))
+    } else {
+        Ok(0)
+    }
+}
+
+fn read_meta_u32(read_txn: &redb::ReadTransaction, key: &str) -> Result<Option<u32>, StoreError> {
+    let table = match read_txn.open_table(META_TABLE) {
+        Ok(t) => t,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(map_table_error(e)),
+    };
+    let Some(guard) = table.get(key).map_err(map_storage_error)? else {
+        return Ok(None);
+    };
+    let bytes = guard.value();
+    if bytes.len() == 4 {
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(bytes);
+        Ok(Some(u32::from_be_bytes(arr)))
+    } else {
+        Ok(None)
     }
 }
 
@@ -240,9 +609,26 @@ impl<P: PeerId> ReadTxn<P> {
 pub struct OptimisticTxn<P: PeerId> {
     store: KvStore<P>,
     ops: Vec<OptimisticOp>,
+    total_bytes: usize,
 }
 
 impl<P: PeerId> OptimisticTxn<P> {
+    fn push_op(&mut self, op: OptimisticOp) -> Result<&mut Self, StoreError> {
+        self.store.config.validate_key_len(op.key(), &self.store.metrics)?;
+        self.store.config.validate_value_len(op.value_len(), &self.store.metrics)?;
+        let new_count = self.ops.len().saturating_add(1);
+        let new_bytes = self
+            .total_bytes
+            .saturating_add(op.key().as_bytes().len())
+            .saturating_add(op.value_len());
+        self.store
+            .config
+            .validate_txn_limits(new_count, new_bytes, &self.store.metrics)?;
+        self.ops.push(op);
+        self.total_bytes = new_bytes;
+        Ok(self)
+    }
+
     pub fn put_crdt_lww(&mut self, key: Key, value: Vec<u8>) -> Result<&mut Self, StoreError> {
         if key.prefix() != KeyPrefix::Crdt {
             return Err(StoreError::TxnModeMismatch {
@@ -251,8 +637,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(crdt:)",
             });
         }
-        self.ops.push(OptimisticOp::PutCrdtLww { key, value });
-        Ok(self)
+        self.push_op(OptimisticOp::PutCrdtLww { key, value })
     }
 
     pub fn delete_crdt_lww(&mut self, key: Key) -> Result<&mut Self, StoreError> {
@@ -263,8 +648,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(crdt:)",
             });
         }
-        self.ops.push(OptimisticOp::DeleteCrdtLww { key });
-        Ok(self)
+        self.push_op(OptimisticOp::DeleteCrdtLww { key })
     }
 
     pub fn put_crdt_mv(&mut self, key: Key, value: ValueOrTombstone) -> Result<&mut Self, StoreError> {
@@ -275,8 +659,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(crdt:)",
             });
         }
-        self.ops.push(OptimisticOp::PutCrdtMv { key, value });
-        Ok(self)
+        self.push_op(OptimisticOp::PutCrdtMv { key, value })
     }
 
     pub fn apply_doc_update(&mut self, key: Key, update: Vec<u8>) -> Result<&mut Self, StoreError> {
@@ -287,8 +670,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(docs:)",
             });
         }
-        self.ops.push(OptimisticOp::ApplyDocUpdate { key, update });
-        Ok(self)
+        self.push_op(OptimisticOp::ApplyDocUpdate { key, update })
     }
 
     pub fn put_local(&mut self, key: Key, value: Vec<u8>) -> Result<&mut Self, StoreError> {
@@ -299,8 +681,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(locl:)",
             });
         }
-        self.ops.push(OptimisticOp::PutLocal { key, value });
-        Ok(self)
+        self.push_op(OptimisticOp::PutLocal { key, value })
     }
 
     pub fn delete_local(&mut self, key: Key) -> Result<&mut Self, StoreError> {
@@ -311,8 +692,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(locl:)",
             });
         }
-        self.ops.push(OptimisticOp::DeleteLocal { key });
-        Ok(self)
+        self.push_op(OptimisticOp::DeleteLocal { key })
     }
 
     pub fn put_memo(&mut self, key: Key, value: Vec<u8>) -> Result<&mut Self, StoreError> {
@@ -323,8 +703,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(memo:)",
             });
         }
-        self.ops.push(OptimisticOp::PutMemo { key, value });
-        Ok(self)
+        self.push_op(OptimisticOp::PutMemo { key, value })
     }
 
     pub fn delete_memo(&mut self, key: Key) -> Result<&mut Self, StoreError> {
@@ -335,8 +714,7 @@ impl<P: PeerId> OptimisticTxn<P> {
                 txn_mode: "OptimisticTxn(memo:)",
             });
         }
-        self.ops.push(OptimisticOp::DeleteMemo { key });
-        Ok(self)
+        self.push_op(OptimisticOp::DeleteMemo { key })
     }
 
     /// Generic write helper that routes by prefix and explicitly rejects `sync:`.
@@ -367,18 +745,35 @@ pub struct PessimisticTxn<P: PeerId> {
     prefix: KeyPrefixFilter,
     fencing_token: u64,
     ops: Vec<ChangesetOp>,
+    total_bytes: usize,
 }
 
 impl<P: PeerId> PessimisticTxn<P> {
     pub fn set(&mut self, key: Key, value: Vec<u8>) -> Result<&mut Self, StoreError> {
         self.validate_key(&key)?;
+        self.store.config.validate_value_len(value.len(), &self.store.metrics)?;
+        let new_count = self.ops.len().saturating_add(1);
+        let new_bytes = self
+            .total_bytes
+            .saturating_add(key.as_bytes().len())
+            .saturating_add(value.len());
+        self.store
+            .config
+            .validate_txn_limits(new_count, new_bytes, &self.store.metrics)?;
         self.ops.push(ChangesetOp::Set { key, value });
+        self.total_bytes = new_bytes;
         Ok(self)
     }
 
     pub fn delete(&mut self, key: Key) -> Result<&mut Self, StoreError> {
         self.validate_key(&key)?;
+        let new_count = self.ops.len().saturating_add(1);
+        let new_bytes = self.total_bytes.saturating_add(key.as_bytes().len());
+        self.store
+            .config
+            .validate_txn_limits(new_count, new_bytes, &self.store.metrics)?;
         self.ops.push(ChangesetOp::Delete { key });
+        self.total_bytes = new_bytes;
         Ok(self)
     }
 
@@ -396,7 +791,7 @@ impl<P: PeerId> PessimisticTxn<P> {
                 prefix: self.prefix.as_str().to_string(),
             });
         }
-        Ok(())
+        self.store.config.validate_key_len(key, &self.store.metrics)
     }
 
     /// Build the atomic `Changeset<P>` for quorum broadcast without committing locally yet.
@@ -421,9 +816,6 @@ impl<P: PeerId> PessimisticTxn<P> {
     }
 }
 
-/// Default maximum number of queued write commands coalesced into a single redb commit.
-pub const DEFAULT_MAX_BATCH_SIZE: usize = 128;
-
 /// Observability counters for the single-writer actor group-commit batching.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WriterStats {
@@ -440,6 +832,23 @@ impl WriterStats {
             self.commands_committed as f64 / self.batches_committed as f64
         }
     }
+}
+
+/// 7x24 runtime health and operational metrics snapshot for `KvStore`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreMetrics {
+    pub writer_alive: bool,
+    pub write_queue_depth: usize,
+    pub in_flight_writes: usize,
+    pub batches_committed: u64,
+    pub commands_committed: u64,
+    pub max_batch_size: u64,
+    pub memo_entries: usize,
+    pub listener_count: usize,
+    pub corrupt_records_skipped: u64,
+    pub limit_rejections: u64,
+    pub listener_panics: u64,
+    pub writer_panics: u64,
 }
 
 #[derive(Default)]
@@ -469,11 +878,18 @@ impl WriterStatsInner {
     }
 }
 
+#[derive(Default)]
+struct StoreMetricsInner {
+    corrupt_records_skipped: AtomicU64,
+    limit_rejections: AtomicU64,
+    listener_panics: AtomicU64,
+    writer_panics: AtomicU64,
+}
+
 struct WriterHandle<P: PeerId> {
     tx: Option<mpsc::Sender<WriteCmd<P>>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
-    #[cfg(test)]
-    exited: Arc<std::sync::atomic::AtomicBool>,
+    exited: Arc<AtomicBool>,
 }
 
 impl<P: PeerId> Drop for WriterHandle<P> {
@@ -491,6 +907,7 @@ impl<P: PeerId> Drop for WriterHandle<P> {
 }
 
 type DbReopener = Arc<dyn Fn() -> Result<Database, StoreError> + Send + Sync>;
+type ListenerMap<P> = RwLock<BTreeMap<ListenerId, ChangeListener<P>>>;
 
 struct InFlightGuard(Arc<AtomicUsize>);
 
@@ -504,10 +921,13 @@ impl Drop for InFlightGuard {
 pub struct KvStore<P: PeerId> {
     db: Arc<RwLock<Arc<Database>>>,
     clock: Arc<HlcClock<P>>,
-    memo: Arc<RwLock<BTreeMap<Key, StoredRecord<P>>>>,
+    config: Arc<StoreConfig>,
+    memo: Arc<RwLock<MemoCache<P>>>,
     writer: Arc<WriterHandle<P>>,
-    listeners: Arc<RwLock<Vec<ChangeListener<P>>>>,
+    listeners: Arc<ListenerMap<P>>,
+    next_listener_id: Arc<AtomicU64>,
     stats: Arc<WriterStatsInner>,
+    metrics: Arc<StoreMetricsInner>,
     in_flight: Arc<AtomicUsize>,
     write_started: Arc<Notify>,
 }
@@ -517,10 +937,13 @@ impl<P: PeerId> Clone for KvStore<P> {
         Self {
             db: Arc::clone(&self.db),
             clock: Arc::clone(&self.clock),
+            config: Arc::clone(&self.config),
             memo: Arc::clone(&self.memo),
             writer: Arc::clone(&self.writer),
             listeners: Arc::clone(&self.listeners),
+            next_listener_id: Arc::clone(&self.next_listener_id),
             stats: Arc::clone(&self.stats),
+            metrics: Arc::clone(&self.metrics),
             in_flight: Arc::clone(&self.in_flight),
             write_started: Arc::clone(&self.write_started),
         }
@@ -529,19 +952,42 @@ impl<P: PeerId> Clone for KvStore<P> {
 
 impl<P: PeerId> KvStore<P> {
     pub fn open_file(path: impl AsRef<Path>, clock: Arc<HlcClock<P>>) -> Result<Self, StoreError> {
+        Self::open_file_with_config(path, clock, StoreConfig::default())
+    }
+
+    pub fn open_file_with_config(
+        path: impl AsRef<Path>,
+        clock: Arc<HlcClock<P>>,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
         let path_buf = path.as_ref().to_path_buf();
         let db = Database::create(&path_buf).map_err(map_db_error)?;
         let reopener: DbReopener = Arc::new(move || Database::create(&path_buf).map_err(map_db_error));
-        Self::from_database_with_reopener(db, Some(reopener), clock, DEFAULT_MAX_BATCH_SIZE)
+        Self::from_database_with_reopener(db, Some(reopener), clock, config)
     }
 
     pub fn open_in_memory(clock: Arc<HlcClock<P>>) -> Result<Self, StoreError> {
-        Self::open_with_backend(QuotaStorageBackend::new_unlimited(), clock)
+        Self::open_in_memory_with_config(clock, StoreConfig::default())
+    }
+
+    pub fn open_in_memory_with_config(
+        clock: Arc<HlcClock<P>>,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_backend_and_config(QuotaStorageBackend::new_unlimited(), clock, config)
     }
 
     pub fn open_with_backend<B: RawStorageBackend>(
         backend: B,
         clock: Arc<HlcClock<P>>,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_backend_and_config(backend, clock, StoreConfig::default())
+    }
+
+    pub fn open_with_backend_and_config<B: RawStorageBackend>(
+        backend: B,
+        clock: Arc<HlcClock<P>>,
+        config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let shared = Arc::new(backend);
         let db = Database::builder()
@@ -552,61 +998,130 @@ impl<P: PeerId> KvStore<P> {
                 .create_with_backend(RedbBackendAdapter(Arc::clone(&shared)))
                 .map_err(map_db_error)
         });
-        Self::from_database_with_reopener(db, Some(reopener), clock, DEFAULT_MAX_BATCH_SIZE)
+        Self::from_database_with_reopener(db, Some(reopener), clock, config)
     }
 
     fn from_database_with_reopener(
         db: Database,
         reopener: Option<DbReopener>,
         clock: Arc<HlcClock<P>>,
-        max_batch_size: usize,
+        config: StoreConfig,
     ) -> Result<Self, StoreError> {
-        let max_batch_size = max_batch_size.max(1);
-        // Only initialize tables if they do not exist yet, so reopening a full (ENOSPC) DB succeeds.
-        let needs_init = {
+        let max_batch_size = config.max_batch_size.max(1);
+        let metrics = Arc::new(StoreMetricsInner::default());
+
+        // Inspect existing tables and metadata without writing first (safe on ENOSPC reopen).
+        let (has_records, has_fingerprints, found_schema, persisted_last_hlc) = {
             let rtxn = db.begin_read().map_err(map_txn_error)?;
-            matches!(rtxn.open_table(RECORDS_TABLE), Err(TableError::TableDoesNotExist(_)))
+            let has_records = !matches!(
+                rtxn.open_table(RECORDS_TABLE),
+                Err(TableError::TableDoesNotExist(_))
+            );
+            let has_fingerprints = !matches!(
+                rtxn.open_table(FINGERPRINTS_TABLE),
+                Err(TableError::TableDoesNotExist(_))
+            );
+            let found_schema = read_meta_u32(&rtxn, SCHEMA_VERSION_KEY)?;
+            let persisted_last_hlc = read_meta_u64(&rtxn, LAST_HLC_KEY)?;
+            (has_records, has_fingerprints, found_schema, persisted_last_hlc)
         };
-        if needs_init {
-            let wtxn = db.begin_write().map_err(map_txn_error)?;
-            {
-                let _ = wtxn.open_table(RECORDS_TABLE).map_err(map_table_error)?;
-                let _ = wtxn.open_table(META_TABLE).map_err(map_table_error)?;
+
+        if let Some(ver) = found_schema {
+            if ver > CURRENT_SCHEMA_VERSION {
+                return Err(StoreError::SchemaVersionMismatch {
+                    found: ver,
+                    supported: CURRENT_SCHEMA_VERSION,
+                });
             }
-            wtxn.commit().map_err(map_commit_error)?;
         }
 
+        if persisted_last_hlc > 0 {
+            clock.seed_watermark(HlcTimestamp { ntp64: persisted_last_hlc });
+        }
+
+        let needs_bootstrap = !has_records || found_schema.is_none() || !has_fingerprints;
+        if needs_bootstrap {
+            let init_res: Result<(), StoreError> = (|| {
+                let wtxn = db.begin_write().map_err(map_txn_error)?;
+                {
+                    let records_table = wtxn.open_table(RECORDS_TABLE).map_err(map_table_error)?;
+                    let mut fp_table = wtxn.open_table(FINGERPRINTS_TABLE).map_err(map_table_error)?;
+                    let mut meta_table = wtxn.open_table(META_TABLE).map_err(map_table_error)?;
+
+                    // Backfill precomputed fingerprints for legacy databases upgraded to schema v1.
+                    if has_records && !has_fingerprints {
+                        for item in records_table.iter().map_err(map_storage_error)? {
+                            let (k_guard, v_guard) = item.map_err(map_storage_error)?;
+                            let k_str = k_guard.value();
+                            match decode_record::<P>(k_str, v_guard.value()) {
+                                Ok(rec) => {
+                                    if rec.key.is_synced() {
+                                        let fp = record_fingerprint(&rec);
+                                        fp_table
+                                            .insert(k_str, fp.as_slice())
+                                            .map_err(map_storage_error)?;
+                                    }
+                                    if rec.meta.hlc.ntp64 > 0 {
+                                        clock.seed_watermark(rec.meta.hlc);
+                                    }
+                                }
+                                Err(e) => {
+                                    metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                                    warn!(key = k_str, error = %e, "skipping corrupt record during fingerprint backfill");
+                                }
+                            }
+                        }
+                    }
+
+                    if found_schema.is_none() {
+                        meta_table
+                            .insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION.to_be_bytes().as_slice())
+                            .map_err(map_storage_error)?;
+                    }
+                }
+                wtxn.commit().map_err(map_commit_error)?;
+                Ok(())
+            })();
+
+            if let Err(err) = init_res {
+                // Allow reopening an already-initialized legacy DB even if disk is currently full.
+                if !(has_records && err.is_storage_full()) {
+                    return Err(err);
+                }
+                warn!(error = %err, "skipping schema/fingerprint bootstrap on full existing database");
+            }
+        }
+
+        let config = Arc::new(config);
         let db = Arc::new(RwLock::new(Arc::new(db)));
-        let memo = Arc::new(RwLock::new(BTreeMap::new()));
-        let listeners: Arc<RwLock<Vec<ChangeListener<P>>>> = Arc::new(RwLock::new(Vec::new()));
+        let memo = Arc::new(RwLock::new(MemoCache::new(config.max_memo_entries)));
+        let listeners: Arc<ListenerMap<P>> = Arc::new(RwLock::new(BTreeMap::new()));
+        let next_listener_id = Arc::new(AtomicU64::new(1));
         let stats = Arc::new(WriterStatsInner::default());
         let in_flight = Arc::new(AtomicUsize::new(0));
         let write_started = Arc::new(Notify::new());
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WriteCmd<P>>(1024);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<WriteCmd<P>>(WRITER_CHANNEL_CAPACITY);
 
         let actor_db = Arc::clone(&db);
         let actor_clock = Arc::clone(&clock);
+        let actor_config = Arc::clone(&config);
         let actor_memo = Arc::clone(&memo);
         let actor_listeners = Arc::clone(&listeners);
         let actor_stats = Arc::clone(&stats);
+        let actor_metrics = Arc::clone(&metrics);
 
-        #[cfg(test)]
-        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
+        let exited = Arc::new(AtomicBool::new(false));
         let actor_exited = Arc::clone(&exited);
 
         let join_handle = std::thread::Builder::new()
             .name("slfdb-writer".to_string())
             .spawn(move || {
-                #[cfg(test)]
-                struct ThreadExitGuard(Arc<std::sync::atomic::AtomicBool>);
-                #[cfg(test)]
+                struct ThreadExitGuard(Arc<AtomicBool>);
                 impl Drop for ThreadExitGuard {
                     fn drop(&mut self) {
                         self.0.store(true, Ordering::SeqCst);
                     }
                 }
-                #[cfg(test)]
                 let _exit_guard = ThreadExitGuard(actor_exited);
 
                 let mut batch = Vec::with_capacity(max_batch_size);
@@ -621,16 +1136,30 @@ impl<P: PeerId> KvStore<P> {
                             | Err(mpsc::error::TryRecvError::Disconnected) => break,
                         }
                     }
-                    execute_batch(
-                        &actor_db,
-                        reopener.as_ref(),
-                        &mut needs_reopen,
-                        &actor_clock,
-                        &actor_memo,
-                        &actor_listeners,
-                        &actor_stats,
-                        &mut batch,
-                    );
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        execute_batch(
+                            &actor_db,
+                            reopener.as_ref(),
+                            &mut needs_reopen,
+                            &actor_clock,
+                            &actor_config,
+                            &actor_memo,
+                            &actor_listeners,
+                            &actor_stats,
+                            &actor_metrics,
+                            &mut batch,
+                        );
+                    }));
+                    if let Err(payload) = res {
+                        actor_metrics.writer_panics.fetch_add(1, Ordering::Relaxed);
+                        needs_reopen = true;
+                        let msg = panic_message(&payload);
+                        error!(panic = %msg, "isolated panic inside slfdb-writer batch execution");
+                        let err = StoreError::Storage(format!("writer batch panicked: {msg}"));
+                        for cmd in batch.drain(..) {
+                            fail_cmd_with_storage(cmd, &err);
+                        }
+                    }
                 }
             })
             .map_err(|e| StoreError::Storage(format!("failed to spawn slfdb-writer thread: {e}")))?;
@@ -638,17 +1167,19 @@ impl<P: PeerId> KvStore<P> {
         let writer = Arc::new(WriterHandle {
             tx: Some(writer_tx),
             join: Mutex::new(Some(join_handle)),
-            #[cfg(test)]
             exited,
         });
 
         Ok(Self {
             db,
             clock,
+            config,
             memo,
             writer,
             listeners,
+            next_listener_id,
             stats,
+            metrics,
             in_flight,
             write_started,
         })
@@ -656,6 +1187,11 @@ impl<P: PeerId> KvStore<P> {
 
     fn writer_tx(&self) -> Result<&mpsc::Sender<WriteCmd<P>>, StoreError> {
         self.writer.tx.as_ref().ok_or(StoreError::ActorClosed)
+    }
+
+    /// Returns true if the background single-writer OS thread is alive.
+    pub fn is_writer_alive(&self) -> bool {
+        !self.writer.exited.load(Ordering::SeqCst)
     }
 
     pub fn in_flight_writes(&self) -> usize {
@@ -676,8 +1212,43 @@ impl<P: PeerId> KvStore<P> {
         self.stats.snapshot()
     }
 
+    /// Snapshot of 7x24 operational and health metrics for this store.
+    pub fn metrics(&self) -> StoreMetrics {
+        let ws = self.stats.snapshot();
+        let write_queue_depth = self
+            .writer
+            .tx
+            .as_ref()
+            .map(|tx| WRITER_CHANNEL_CAPACITY.saturating_sub(tx.capacity()))
+            .unwrap_or(0);
+        let memo_entries = self.memo.read().unwrap_or_else(|e| e.into_inner()).len();
+        let listener_count = self.listeners.read().unwrap_or_else(|e| e.into_inner()).len();
+        StoreMetrics {
+            writer_alive: self.is_writer_alive(),
+            write_queue_depth,
+            in_flight_writes: self.in_flight.load(Ordering::SeqCst),
+            batches_committed: ws.batches_committed,
+            commands_committed: ws.commands_committed,
+            max_batch_size: ws.max_batch_size,
+            memo_entries,
+            listener_count,
+            corrupt_records_skipped: self.metrics.corrupt_records_skipped.load(Ordering::Relaxed),
+            limit_rejections: self.metrics.limit_rejections.load(Ordering::Relaxed),
+            listener_panics: self.metrics.listener_panics.load(Ordering::Relaxed),
+            writer_panics: self.metrics.writer_panics.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
+    }
+
+    pub fn memo_len(&self) -> usize {
+        self.memo.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     #[cfg(test)]
-    pub(crate) fn writer_exited_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+    pub(crate) fn writer_exited_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.writer.exited)
     }
 
@@ -689,25 +1260,41 @@ impl<P: PeerId> KvStore<P> {
         self.clock.peer_id()
     }
 
-    pub fn add_change_listener(&self, listener: ChangeListener<P>) {
+    /// Register a change listener and return its `ListenerId` for later removal.
+    pub fn add_change_listener(&self, listener: ChangeListener<P>) -> ListenerId {
+        let id = ListenerId(self.next_listener_id.fetch_add(1, Ordering::Relaxed));
         self.listeners
             .write()
-            .expect("listeners lock poisoned")
-            .push(listener);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, listener);
+        id
     }
 
-    /// Lock-free snapshot read transaction.
+    /// Unregister a previously added change listener. Returns `true` if it was present.
+    pub fn remove_change_listener(&self, id: ListenerId) -> bool {
+        self.listeners
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+            .is_some()
+    }
+
+    /// Lock-free snapshot read transaction. Does NOT clone the in-memory `memo:` table.
     pub fn begin_read(&self) -> Result<ReadTxn<P>, StoreError> {
-        let db = Arc::clone(&self.db.read().expect("db lock poisoned"));
+        let db = Arc::clone(&self.db.read().unwrap_or_else(|e| e.into_inner()));
         let read_txn = db.begin_read().map_err(map_txn_error)?;
-        let memo_snapshot = self.memo.read().expect("memo lock poisoned").clone();
-        Ok(ReadTxn { read_txn, memo_snapshot })
+        Ok(ReadTxn {
+            read_txn,
+            memo: Arc::clone(&self.memo),
+            metrics: Arc::clone(&self.metrics),
+        })
     }
 
     pub fn begin_optimistic(&self) -> OptimisticTxn<P> {
         OptimisticTxn {
             store: self.clone(),
             ops: Vec::new(),
+            total_bytes: 0,
         }
     }
 
@@ -730,6 +1317,7 @@ impl<P: PeerId> KvStore<P> {
             prefix,
             fencing_token,
             ops: Vec::new(),
+            total_bytes: 0,
         })
     }
 
@@ -745,6 +1333,8 @@ impl<P: PeerId> KvStore<P> {
                 txn_mode: "memo",
             });
         }
+        self.config.validate_key_len(&key, &self.metrics)?;
+        self.config.validate_value_len(value.len(), &self.metrics)?;
         let hlc = self.clock.now();
         let record = StoredRecord {
             key: key.clone(),
@@ -758,14 +1348,14 @@ impl<P: PeerId> KvStore<P> {
         };
         self.memo
             .write()
-            .expect("memo lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), record.clone());
         let change = StoreChange {
             key,
             record,
             is_remote: false,
         };
-        notify_listeners(&self.listeners, std::slice::from_ref(&change));
+        notify_listeners(&self.listeners, &self.metrics, std::slice::from_ref(&change));
         Ok(change)
     }
 
@@ -777,6 +1367,7 @@ impl<P: PeerId> KvStore<P> {
                 txn_mode: "memo",
             });
         }
+        self.config.validate_key_len(&key, &self.metrics)?;
         let hlc = self.clock.now();
         let record = StoredRecord {
             key: key.clone(),
@@ -790,14 +1381,14 @@ impl<P: PeerId> KvStore<P> {
         };
         self.memo
             .write()
-            .expect("memo lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), record.clone());
         let change = StoreChange {
             key,
             record,
             is_remote: false,
         };
-        notify_listeners(&self.listeners, std::slice::from_ref(&change));
+        notify_listeners(&self.listeners, &self.metrics, std::slice::from_ref(&change));
         Ok(change)
     }
 
@@ -870,6 +1461,66 @@ impl<P: PeerId> KvStore<P> {
         rx.await.map_err(|_| StoreError::ActorClosed)?
     }
 
+    /// Purge `crdt:` and `sync:` tombstones whose HLC is older than `now - min_age`
+    /// and persist the monotonic tombstone GC watermark in `META_TABLE`.
+    pub async fn gc_tombstones(&self, min_age: Duration) -> Result<TombstoneGcReport, StoreError> {
+        let now_ms = self.clock.local_now_ms();
+        let age_ms = min_age.as_millis() as u64;
+        let cutoff_ms = now_ms.saturating_sub(age_ms);
+        self.gc_tombstones_before(HlcTimestamp::from_unix_ms(cutoff_ms))
+            .await
+    }
+
+    /// Purge `crdt:` and `sync:` tombstones with `hlc <= cutoff_hlc` and persist the watermark.
+    pub async fn gc_tombstones_before(
+        &self,
+        cutoff_hlc: HlcTimestamp,
+    ) -> Result<TombstoneGcReport, StoreError> {
+        let _guard = self.track_in_flight();
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()?
+            .send(WriteCmd::GcTombstones {
+                cutoff_hlc,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| StoreError::ActorClosed)?;
+        rx.await.map_err(|_| StoreError::ActorClosed)?
+    }
+
+    /// Run `y-octo` GC/compaction across all persisted `docs:` entries.
+    pub async fn compact_docs(&self) -> Result<DocCompactReport, StoreError> {
+        let _guard = self.track_in_flight();
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()?
+            .send(WriteCmd::CompactDocs { reply: tx })
+            .await
+            .map_err(|_| StoreError::ActorClosed)?;
+        rx.await.map_err(|_| StoreError::ActorClosed)?
+    }
+
+    /// Run `redb` storage compaction to reclaim freed pages back to the OS.
+    pub async fn compact_storage(&self) -> Result<bool, StoreError> {
+        let _guard = self.track_in_flight();
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()?
+            .send(WriteCmd::CompactStorage { reply: tx })
+            .await
+            .map_err(|_| StoreError::ActorClosed)?;
+        rx.await.map_err(|_| StoreError::ActorClosed)?
+    }
+
+    /// Barrier ensuring all previously submitted writes have been committed to disk.
+    pub async fn flush(&self) -> Result<(), StoreError> {
+        let _guard = self.track_in_flight();
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx()?
+            .send(WriteCmd::Flush { reply: tx })
+            .await
+            .map_err(|_| StoreError::ActorClosed)?;
+        rx.await.map_err(|_| StoreError::ActorClosed)?
+    }
+
     pub fn range_fingerprint(
         &self,
         start_inclusive: Option<&str>,
@@ -883,29 +1534,80 @@ impl<P: PeerId> KvStore<P> {
     }
 
     pub fn state_hash(&self) -> Result<[u8; 32], StoreError> {
-        let records = self.all_synced_records()?;
-        let mut hasher = blake3::Hasher::new();
-        for rec in &records {
-            hasher.update(&record_fingerprint(rec));
+        let rtxn = self.begin_read()?;
+        match rtxn.read_txn.open_table(FINGERPRINTS_TABLE) {
+            Ok(fp_table) => {
+                let mut hasher = blake3::Hasher::new();
+                for item in fp_table.iter().map_err(map_storage_error)? {
+                    let (_, v_guard) = item.map_err(map_storage_error)?;
+                    let bytes = v_guard.value();
+                    if bytes.len() == 32 {
+                        hasher.update(bytes);
+                    }
+                }
+                Ok(*hasher.finalize().as_bytes())
+            }
+            Err(TableError::TableDoesNotExist(_)) => {
+                let records = rtxn.scan_synced_range(None, None)?;
+                let mut hasher = blake3::Hasher::new();
+                for rec in &records {
+                    hasher.update(&record_fingerprint(rec));
+                }
+                Ok(*hasher.finalize().as_bytes())
+            }
+            Err(e) => Err(map_table_error(e)),
         }
-        Ok(*hasher.finalize().as_bytes())
     }
 
     pub fn max_fencing_token(&self) -> Result<u64, StoreError> {
         self.begin_read()?.max_fencing_token()
     }
+
+    pub fn schema_version(&self) -> Result<Option<u32>, StoreError> {
+        self.begin_read()?.schema_version()
+    }
+
+    pub fn last_hlc(&self) -> Result<HlcTimestamp, StoreError> {
+        self.begin_read()?.last_hlc()
+    }
+
+    pub fn tombstone_gc_watermark(&self) -> Result<HlcTimestamp, StoreError> {
+        self.begin_read()?.tombstone_gc_watermark()
+    }
+}
+
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
 }
 
 fn notify_listeners<P: PeerId>(
-    listeners: &Arc<RwLock<Vec<ChangeListener<P>>>>,
+    listeners: &Arc<ListenerMap<P>>,
+    metrics: &StoreMetricsInner,
     changes: &[StoreChange<P>],
 ) {
     if changes.is_empty() {
         return;
     }
-    let cbs = listeners.read().expect("listeners lock poisoned").clone();
-    for cb in cbs {
-        cb(changes);
+    let cbs: Vec<(ListenerId, ChangeListener<P>)> = listeners
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&id, cb)| (id, Arc::clone(cb)))
+        .collect();
+    for (id, cb) in cbs {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(changes);
+        })) {
+            metrics.listener_panics.fetch_add(1, Ordering::Relaxed);
+            let msg = panic_message(&payload);
+            error!(listener_id = id.0, panic = %msg, "isolated panic in ChangeListener callback");
+        }
     }
 }
 
@@ -952,6 +1654,17 @@ enum StagedReply<P: PeerId> {
         reply: oneshot::Sender<Result<u64, StoreError>>,
         outcome: Result<u64, StoreError>,
     },
+    GcTombstones {
+        reply: oneshot::Sender<Result<TombstoneGcReport, StoreError>>,
+        outcome: Result<TombstoneGcReport, StoreError>,
+    },
+    CompactDocs {
+        reply: oneshot::Sender<Result<DocCompactReport, StoreError>>,
+        outcome: Result<DocCompactReport, StoreError>,
+    },
+    Flush {
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
 }
 
 impl<P: PeerId> StagedReply<P> {
@@ -985,6 +1698,23 @@ impl<P: PeerId> StagedReply<P> {
                 };
                 let _ = reply.send(res);
             }
+            StagedReply::GcTombstones { reply, outcome } => {
+                let res = match outcome {
+                    Ok(_) => Err(clone_storage_error(err)),
+                    Err(logic_err) => Err(logic_err),
+                };
+                let _ = reply.send(res);
+            }
+            StagedReply::CompactDocs { reply, outcome } => {
+                let res = match outcome {
+                    Ok(_) => Err(clone_storage_error(err)),
+                    Err(logic_err) => Err(logic_err),
+                };
+                let _ = reply.send(res);
+            }
+            StagedReply::Flush { reply } => {
+                let _ = reply.send(Err(clone_storage_error(err)));
+            }
         }
     }
 }
@@ -1003,24 +1733,50 @@ fn fail_cmd_with_storage<P: PeerId>(cmd: WriteCmd<P>, err: &StoreError) {
         WriteCmd::UpdateMaxFencingToken { reply, .. } => {
             let _ = reply.send(Err(clone_storage_error(err)));
         }
+        WriteCmd::GcTombstones { reply, .. } => {
+            let _ = reply.send(Err(clone_storage_error(err)));
+        }
+        WriteCmd::CompactDocs { reply } => {
+            let _ = reply.send(Err(clone_storage_error(err)));
+        }
+        WriteCmd::CompactStorage { reply } => {
+            let _ = reply.send(Err(clone_storage_error(err)));
+        }
+        WriteCmd::Flush { reply } => {
+            let _ = reply.send(Err(clone_storage_error(err)));
+        }
     }
 }
 
+fn read_meta_table_u64(meta_table: &redb::Table<&str, &[u8]>, key: &str) -> Result<u64, StoreError> {
+    match meta_table.get(key).map_err(map_storage_error)? {
+        Some(g) if g.value().len() == 8 => {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(g.value());
+            Ok(u64::from_be_bytes(arr))
+        }
+        _ => Ok(0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_batch<P: PeerId>(
     db_slot: &Arc<RwLock<Arc<Database>>>,
     reopener: Option<&DbReopener>,
     needs_reopen: &mut bool,
     clock: &HlcClock<P>,
-    memo: &Arc<RwLock<BTreeMap<Key, StoredRecord<P>>>>,
-    listeners: &Arc<RwLock<Vec<ChangeListener<P>>>>,
+    config: &StoreConfig,
+    memo: &Arc<RwLock<MemoCache<P>>>,
+    listeners: &Arc<ListenerMap<P>>,
     stats: &WriterStatsInner,
+    metrics: &StoreMetricsInner,
     batch: &mut Vec<WriteCmd<P>>,
 ) {
     if *needs_reopen {
         if let Some(reopen) = reopener {
             match reopen() {
                 Ok(fresh) => {
-                    *db_slot.write().expect("db lock poisoned") = Arc::new(fresh);
+                    *db_slot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
                     *needs_reopen = false;
                 }
                 Err(storage_err) => {
@@ -1032,298 +1788,526 @@ fn execute_batch<P: PeerId>(
             }
         }
     }
-    let db = Arc::clone(&db_slot.read().expect("db lock poisoned"));
-    let wtxn = match db.begin_write().map_err(map_txn_error) {
-        Ok(t) => t,
-        Err(storage_err) => {
-            *needs_reopen = true;
-            for cmd in batch.drain(..) {
-                fail_cmd_with_storage(cmd, &storage_err);
-            }
-            return;
-        }
-    };
 
-    let mut staged_replies: Vec<StagedReply<P>> = Vec::with_capacity(batch.len());
-    let mut any_disk_writes = false;
-    let mut persisted_cmd_count: usize = 0;
-    let mut batch_storage_err: Option<StoreError> = None;
-
-    'txn: {
-        let mut table = match wtxn.open_table(RECORDS_TABLE).map_err(map_table_error) {
-            Ok(t) => t,
-            Err(err) => {
-                batch_storage_err = Some(err);
-                break 'txn;
-            }
-        };
-        let mut meta_table = match wtxn.open_table(META_TABLE).map_err(map_table_error) {
-            Ok(t) => t,
-            Err(err) => {
-                batch_storage_err = Some(err);
-                break 'txn;
-            }
-        };
-
-        let initial_max_token = match meta_table.get(MAX_FENCING_KEY).map_err(map_storage_error) {
-            Ok(Some(g)) if g.value().len() == 8 => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(g.value());
-                u64::from_be_bytes(arr)
-            }
-            Ok(_) => 0,
-            Err(err) => {
-                batch_storage_err = Some(err);
-                break 'txn;
-            }
-        };
-        let mut batch_max_token = initial_max_token;
-
-        let mut iter = batch.drain(..);
-        while let Some(cmd) = iter.next() {
-            match cmd {
-                WriteCmd::CommitOptimistic { ops, reply } => {
-                    match stage_optimistic(&table, clock, &ops) {
-                        Ok(staged) => {
-                            let mut wrote = false;
-                            for (k, bytes) in &staged.encoded_writes {
-                                if let Err(se) = table
-                                    .insert(k.as_str(), bytes.as_slice())
-                                    .map_err(map_storage_error)
-                                {
-                                    batch_storage_err = Some(se);
-                                    break;
-                                }
-                                wrote = true;
-                            }
-                            if let Some(ref se) = batch_storage_err {
-                                let _ = reply.send(Err(clone_storage_error(se)));
-                                for rem in iter {
-                                    fail_cmd_with_storage(rem, se);
-                                }
-                                break;
-                            }
-                            if wrote {
-                                any_disk_writes = true;
-                                persisted_cmd_count += 1;
-                            }
-                            staged_replies.push(StagedReply::Optimistic {
-                                reply,
-                                outcome: Ok((staged.disk_changes, staged.memo_pending)),
-                            });
-                        }
-                        Err(err) if is_storage_error(&err) => {
-                            let _ = reply.send(Err(clone_storage_error(&err)));
-                            for rem in iter {
-                                fail_cmd_with_storage(rem, &err);
-                            }
-                            batch_storage_err = Some(err);
-                            break;
-                        }
-                        Err(logic_err) => {
-                            staged_replies.push(StagedReply::Optimistic {
-                                reply,
-                                outcome: Err(logic_err),
-                            });
-                        }
-                    }
-                }
-                WriteCmd::ApplyRemoteRecords { records, reply } => {
-                    match stage_apply_remote(&table, clock, records, batch_max_token) {
-                        Ok(staged) => {
-                            let mut wrote = false;
-                            for (k, bytes) in &staged.encoded_writes {
-                                if let Err(se) = table
-                                    .insert(k.as_str(), bytes.as_slice())
-                                    .map_err(map_storage_error)
-                                {
-                                    batch_storage_err = Some(se);
-                                    break;
-                                }
-                                wrote = true;
-                            }
-                            if let Some(ref se) = batch_storage_err {
-                                let _ = reply.send(Err(clone_storage_error(se)));
-                                for rem in iter {
-                                    fail_cmd_with_storage(rem, se);
-                                }
-                                break;
-                            }
-                            if staged.new_max_token > batch_max_token {
-                                batch_max_token = staged.new_max_token;
-                                wrote = true;
-                            }
-                            if wrote {
-                                any_disk_writes = true;
-                                persisted_cmd_count += 1;
-                            }
-                            staged_replies.push(StagedReply::ApplyRemote {
-                                reply,
-                                outcome: Ok(staged.report),
-                            });
-                        }
-                        Err(err) if is_storage_error(&err) => {
-                            let _ = reply.send(Err(clone_storage_error(&err)));
-                            for rem in iter {
-                                fail_cmd_with_storage(rem, &err);
-                            }
-                            batch_storage_err = Some(err);
-                            break;
-                        }
-                        Err(logic_err) => {
-                            staged_replies.push(StagedReply::ApplyRemote {
-                                reply,
-                                outcome: Err(logic_err),
-                            });
-                        }
-                    }
-                }
-                WriteCmd::ApplyPessimisticChangeset { changeset, reply } => {
-                    match stage_apply_pessimistic(&table, clock, &changeset, batch_max_token) {
-                        Ok(staged) => {
-                            let mut wrote = false;
-                            for (k, bytes) in &staged.encoded_writes {
-                                if let Err(se) = table
-                                    .insert(k.as_str(), bytes.as_slice())
-                                    .map_err(map_storage_error)
-                                {
-                                    batch_storage_err = Some(se);
-                                    break;
-                                }
-                                wrote = true;
-                            }
-                            if let Some(ref se) = batch_storage_err {
-                                let _ = reply.send(Err(clone_storage_error(se)));
-                                for rem in iter {
-                                    fail_cmd_with_storage(rem, se);
-                                }
-                                break;
-                            }
-                            if staged.new_max_token > batch_max_token {
-                                batch_max_token = staged.new_max_token;
-                                wrote = true;
-                            }
-                            if wrote {
-                                any_disk_writes = true;
-                                persisted_cmd_count += 1;
-                            }
-                            staged_replies.push(StagedReply::ApplyPessimistic {
-                                reply,
-                                outcome: Ok(staged.changes),
-                            });
-                        }
-                        Err(err) if is_storage_error(&err) => {
-                            let _ = reply.send(Err(clone_storage_error(&err)));
-                            for rem in iter {
-                                fail_cmd_with_storage(rem, &err);
-                            }
-                            batch_storage_err = Some(err);
-                            break;
-                        }
-                        Err(logic_err) => {
-                            staged_replies.push(StagedReply::ApplyPessimistic {
-                                reply,
-                                outcome: Err(logic_err),
-                            });
-                        }
-                    }
-                }
-                WriteCmd::UpdateMaxFencingToken { token, reply } => {
-                    let updated = batch_max_token.max(token);
-                    if updated > batch_max_token {
-                        batch_max_token = updated;
-                        any_disk_writes = true;
-                        persisted_cmd_count += 1;
-                    }
-                    staged_replies.push(StagedReply::UpdateFencing {
-                        reply,
-                        outcome: Ok(updated),
-                    });
-                }
-            }
-        }
-
-        if batch_storage_err.is_none() && batch_max_token > initial_max_token {
-            if let Err(se) = meta_table
-                .insert(MAX_FENCING_KEY, batch_max_token.to_be_bytes().as_slice())
-                .map_err(map_storage_error)
-            {
-                batch_storage_err = Some(se);
-            }
+    // Separate out CompactStorage commands which require exclusive &mut Database outside any WriteTransaction.
+    let mut deferred_compacts: Vec<oneshot::Sender<Result<bool, StoreError>>> = Vec::new();
+    let mut regular_cmds: Vec<WriteCmd<P>> = Vec::with_capacity(batch.len());
+    for cmd in batch.drain(..) {
+        match cmd {
+            WriteCmd::CompactStorage { reply } => deferred_compacts.push(reply),
+            other => regular_cmds.push(other),
         }
     }
 
-    if let Some(se) = batch_storage_err {
-        // Drop wtxn without committing => full atomic rollback, no memo updates, no listeners.
-        drop(wtxn);
-        *needs_reopen = true;
-        for cmd in batch.drain(..) {
-            fail_cmd_with_storage(cmd, &se);
-        }
-        for sr in staged_replies {
-            sr.fail_with_storage(&se);
-        }
-        return;
-    }
+    if !regular_cmds.is_empty() {
+        let db = Arc::clone(&db_slot.read().unwrap_or_else(|e| e.into_inner()));
+        let wtxn = match db.begin_write().map_err(map_txn_error) {
+            Ok(t) => t,
+            Err(storage_err) => {
+                *needs_reopen = true;
+                for cmd in regular_cmds {
+                    fail_cmd_with_storage(cmd, &storage_err);
+                }
+                for reply in deferred_compacts {
+                    let _ = reply.send(Err(clone_storage_error(&storage_err)));
+                }
+                return;
+            }
+        };
 
-    if any_disk_writes {
-        if let Err(commit_err) = wtxn.commit().map_err(map_commit_error) {
-            // Full rollback on commit error (e.g. ENOSPC): no memo updates, no listeners.
+        let mut staged_replies: Vec<StagedReply<P>> = Vec::with_capacity(regular_cmds.len());
+        let mut any_disk_writes = false;
+        let mut persisted_cmd_count: usize = 0;
+        let mut batch_storage_err: Option<StoreError> = None;
+
+        'txn: {
+            let mut table = match wtxn.open_table(RECORDS_TABLE).map_err(map_table_error) {
+                Ok(t) => t,
+                Err(err) => {
+                    batch_storage_err = Some(err);
+                    break 'txn;
+                }
+            };
+            let mut fp_table = match wtxn.open_table(FINGERPRINTS_TABLE).map_err(map_table_error) {
+                Ok(t) => t,
+                Err(err) => {
+                    batch_storage_err = Some(err);
+                    break 'txn;
+                }
+            };
+            let mut meta_table = match wtxn.open_table(META_TABLE).map_err(map_table_error) {
+                Ok(t) => t,
+                Err(err) => {
+                    batch_storage_err = Some(err);
+                    break 'txn;
+                }
+            };
+
+            let initial_max_token = match read_meta_table_u64(&meta_table, MAX_FENCING_KEY) {
+                Ok(v) => v,
+                Err(err) => {
+                    batch_storage_err = Some(err);
+                    break 'txn;
+                }
+            };
+            let initial_last_hlc = match read_meta_table_u64(&meta_table, LAST_HLC_KEY) {
+                Ok(v) => v,
+                Err(err) => {
+                    batch_storage_err = Some(err);
+                    break 'txn;
+                }
+            };
+            let initial_gc_watermark = match read_meta_table_u64(&meta_table, TOMBSTONE_GC_WATERMARK_KEY) {
+                Ok(v) => v,
+                Err(err) => {
+                    batch_storage_err = Some(err);
+                    break 'txn;
+                }
+            };
+
+            let mut batch_max_token = initial_max_token;
+            let mut batch_max_hlc = initial_last_hlc;
+            let mut batch_gc_watermark = initial_gc_watermark;
+
+            let mut iter = regular_cmds.into_iter();
+            while let Some(cmd) = iter.next() {
+                match cmd {
+                    WriteCmd::CommitOptimistic { ops, reply } => {
+                        match stage_optimistic(&table, clock, config, metrics, &ops) {
+                            Ok(staged) => {
+                                let mut wrote = false;
+                                for (k, bytes, fp_opt) in &staged.encoded_writes {
+                                    if let Err(se) = table
+                                        .insert(k.as_str(), bytes.as_slice())
+                                        .map_err(map_storage_error)
+                                    {
+                                        batch_storage_err = Some(se);
+                                        break;
+                                    }
+                                    if let Some(fp) = fp_opt {
+                                        if let Err(se) = fp_table
+                                            .insert(k.as_str(), fp.as_slice())
+                                            .map_err(map_storage_error)
+                                        {
+                                            batch_storage_err = Some(se);
+                                            break;
+                                        }
+                                    }
+                                    wrote = true;
+                                }
+                                if let Some(ref se) = batch_storage_err {
+                                    let _ = reply.send(Err(clone_storage_error(se)));
+                                    for rem in iter {
+                                        fail_cmd_with_storage(rem, se);
+                                    }
+                                    break;
+                                }
+                                if wrote {
+                                    any_disk_writes = true;
+                                    persisted_cmd_count += 1;
+                                    batch_max_hlc = batch_max_hlc.max(clock.last_hlc().ntp64);
+                                }
+                                staged_replies.push(StagedReply::Optimistic {
+                                    reply,
+                                    outcome: Ok((staged.disk_changes, staged.memo_pending)),
+                                });
+                            }
+                            Err(err) if is_storage_error(&err) => {
+                                let _ = reply.send(Err(clone_storage_error(&err)));
+                                for rem in iter {
+                                    fail_cmd_with_storage(rem, &err);
+                                }
+                                batch_storage_err = Some(err);
+                                break;
+                            }
+                            Err(logic_err) => {
+                                staged_replies.push(StagedReply::Optimistic {
+                                    reply,
+                                    outcome: Err(logic_err),
+                                });
+                            }
+                        }
+                    }
+                    WriteCmd::ApplyRemoteRecords { records, reply } => {
+                        match stage_apply_remote(&table, clock, config, metrics, records, batch_max_token) {
+                            Ok(staged) => {
+                                let mut wrote = false;
+                                for (k, bytes, fp_opt) in &staged.encoded_writes {
+                                    if let Err(se) = table
+                                        .insert(k.as_str(), bytes.as_slice())
+                                        .map_err(map_storage_error)
+                                    {
+                                        batch_storage_err = Some(se);
+                                        break;
+                                    }
+                                    if let Some(fp) = fp_opt {
+                                        if let Err(se) = fp_table
+                                            .insert(k.as_str(), fp.as_slice())
+                                            .map_err(map_storage_error)
+                                        {
+                                            batch_storage_err = Some(se);
+                                            break;
+                                        }
+                                    }
+                                    wrote = true;
+                                }
+                                if let Some(ref se) = batch_storage_err {
+                                    let _ = reply.send(Err(clone_storage_error(se)));
+                                    for rem in iter {
+                                        fail_cmd_with_storage(rem, se);
+                                    }
+                                    break;
+                                }
+                                if staged.new_max_token > batch_max_token {
+                                    batch_max_token = staged.new_max_token;
+                                    wrote = true;
+                                }
+                                if wrote {
+                                    any_disk_writes = true;
+                                    persisted_cmd_count += 1;
+                                    batch_max_hlc = batch_max_hlc.max(clock.last_hlc().ntp64);
+                                }
+                                staged_replies.push(StagedReply::ApplyRemote {
+                                    reply,
+                                    outcome: Ok(staged.report),
+                                });
+                            }
+                            Err(err) if is_storage_error(&err) => {
+                                let _ = reply.send(Err(clone_storage_error(&err)));
+                                for rem in iter {
+                                    fail_cmd_with_storage(rem, &err);
+                                }
+                                batch_storage_err = Some(err);
+                                break;
+                            }
+                            Err(logic_err) => {
+                                staged_replies.push(StagedReply::ApplyRemote {
+                                    reply,
+                                    outcome: Err(logic_err),
+                                });
+                            }
+                        }
+                    }
+                    WriteCmd::ApplyPessimisticChangeset { changeset, reply } => {
+                        match stage_apply_pessimistic(&table, clock, config, metrics, &changeset, batch_max_token) {
+                            Ok(staged) => {
+                                let mut wrote = false;
+                                for (k, bytes, fp_opt) in &staged.encoded_writes {
+                                    if let Err(se) = table
+                                        .insert(k.as_str(), bytes.as_slice())
+                                        .map_err(map_storage_error)
+                                    {
+                                        batch_storage_err = Some(se);
+                                        break;
+                                    }
+                                    if let Some(fp) = fp_opt {
+                                        if let Err(se) = fp_table
+                                            .insert(k.as_str(), fp.as_slice())
+                                            .map_err(map_storage_error)
+                                        {
+                                            batch_storage_err = Some(se);
+                                            break;
+                                        }
+                                    }
+                                    wrote = true;
+                                }
+                                if let Some(ref se) = batch_storage_err {
+                                    let _ = reply.send(Err(clone_storage_error(se)));
+                                    for rem in iter {
+                                        fail_cmd_with_storage(rem, se);
+                                    }
+                                    break;
+                                }
+                                if staged.new_max_token > batch_max_token {
+                                    batch_max_token = staged.new_max_token;
+                                    wrote = true;
+                                }
+                                if wrote {
+                                    any_disk_writes = true;
+                                    persisted_cmd_count += 1;
+                                    batch_max_hlc = batch_max_hlc
+                                        .max(clock.last_hlc().ntp64)
+                                        .max(changeset.hlc.ntp64);
+                                }
+                                staged_replies.push(StagedReply::ApplyPessimistic {
+                                    reply,
+                                    outcome: Ok(staged.changes),
+                                });
+                            }
+                            Err(err) if is_storage_error(&err) => {
+                                let _ = reply.send(Err(clone_storage_error(&err)));
+                                for rem in iter {
+                                    fail_cmd_with_storage(rem, &err);
+                                }
+                                batch_storage_err = Some(err);
+                                break;
+                            }
+                            Err(logic_err) => {
+                                staged_replies.push(StagedReply::ApplyPessimistic {
+                                    reply,
+                                    outcome: Err(logic_err),
+                                });
+                            }
+                        }
+                    }
+                    WriteCmd::UpdateMaxFencingToken { token, reply } => {
+                        let updated = batch_max_token.max(token);
+                        if updated > batch_max_token {
+                            batch_max_token = updated;
+                            any_disk_writes = true;
+                            persisted_cmd_count += 1;
+                        }
+                        staged_replies.push(StagedReply::UpdateFencing {
+                            reply,
+                            outcome: Ok(updated),
+                        });
+                    }
+                    WriteCmd::GcTombstones { cutoff_hlc, reply } => {
+                        match stage_gc_tombstones::<P>(&table, metrics, cutoff_hlc) {
+                            Ok((to_remove, report)) => {
+                                for k in &to_remove {
+                                    if let Err(se) = table.remove(k.as_str()).map_err(map_storage_error) {
+                                        batch_storage_err = Some(se);
+                                        break;
+                                    }
+                                    if let Err(se) = fp_table.remove(k.as_str()).map_err(map_storage_error) {
+                                        batch_storage_err = Some(se);
+                                        break;
+                                    }
+                                }
+                                if let Some(ref se) = batch_storage_err {
+                                    let _ = reply.send(Err(clone_storage_error(se)));
+                                    for rem in iter {
+                                        fail_cmd_with_storage(rem, se);
+                                    }
+                                    break;
+                                }
+                                if !to_remove.is_empty() || cutoff_hlc.ntp64 > batch_gc_watermark {
+                                    batch_gc_watermark = batch_gc_watermark.max(cutoff_hlc.ntp64);
+                                    any_disk_writes = true;
+                                    persisted_cmd_count += 1;
+                                }
+                                staged_replies.push(StagedReply::GcTombstones {
+                                    reply,
+                                    outcome: Ok(report),
+                                });
+                            }
+                            Err(err) if is_storage_error(&err) => {
+                                let _ = reply.send(Err(clone_storage_error(&err)));
+                                for rem in iter {
+                                    fail_cmd_with_storage(rem, &err);
+                                }
+                                batch_storage_err = Some(err);
+                                break;
+                            }
+                            Err(logic_err) => {
+                                staged_replies.push(StagedReply::GcTombstones {
+                                    reply,
+                                    outcome: Err(logic_err),
+                                });
+                            }
+                        }
+                    }
+                    WriteCmd::CompactDocs { reply } => {
+                        match stage_compact_docs::<P>(&table, metrics) {
+                            Ok((updates, report)) => {
+                                let mut wrote = false;
+                                for (k, bytes, fp) in &updates {
+                                    if let Err(se) = table
+                                        .insert(k.as_str(), bytes.as_slice())
+                                        .map_err(map_storage_error)
+                                    {
+                                        batch_storage_err = Some(se);
+                                        break;
+                                    }
+                                    if let Err(se) = fp_table
+                                        .insert(k.as_str(), fp.as_slice())
+                                        .map_err(map_storage_error)
+                                    {
+                                        batch_storage_err = Some(se);
+                                        break;
+                                    }
+                                    wrote = true;
+                                }
+                                if let Some(ref se) = batch_storage_err {
+                                    let _ = reply.send(Err(clone_storage_error(se)));
+                                    for rem in iter {
+                                        fail_cmd_with_storage(rem, se);
+                                    }
+                                    break;
+                                }
+                                if wrote {
+                                    any_disk_writes = true;
+                                    persisted_cmd_count += 1;
+                                }
+                                staged_replies.push(StagedReply::CompactDocs {
+                                    reply,
+                                    outcome: Ok(report),
+                                });
+                            }
+                            Err(err) if is_storage_error(&err) => {
+                                let _ = reply.send(Err(clone_storage_error(&err)));
+                                for rem in iter {
+                                    fail_cmd_with_storage(rem, &err);
+                                }
+                                batch_storage_err = Some(err);
+                                break;
+                            }
+                            Err(logic_err) => {
+                                staged_replies.push(StagedReply::CompactDocs {
+                                    reply,
+                                    outcome: Err(logic_err),
+                                });
+                            }
+                        }
+                    }
+                    WriteCmd::Flush { reply } => {
+                        staged_replies.push(StagedReply::Flush { reply });
+                    }
+                    WriteCmd::CompactStorage { .. } => unreachable!(),
+                }
+            }
+
+            if batch_storage_err.is_none() && batch_max_token > initial_max_token {
+                if let Err(se) = meta_table
+                    .insert(MAX_FENCING_KEY, batch_max_token.to_be_bytes().as_slice())
+                    .map_err(map_storage_error)
+                {
+                    batch_storage_err = Some(se);
+                }
+            }
+            if batch_storage_err.is_none() && any_disk_writes && batch_max_hlc > initial_last_hlc {
+                if let Err(se) = meta_table
+                    .insert(LAST_HLC_KEY, batch_max_hlc.to_be_bytes().as_slice())
+                    .map_err(map_storage_error)
+                {
+                    batch_storage_err = Some(se);
+                }
+            }
+            if batch_storage_err.is_none() && batch_gc_watermark > initial_gc_watermark {
+                if let Err(se) = meta_table
+                    .insert(
+                        TOMBSTONE_GC_WATERMARK_KEY,
+                        batch_gc_watermark.to_be_bytes().as_slice(),
+                    )
+                    .map_err(map_storage_error)
+                {
+                    batch_storage_err = Some(se);
+                }
+            }
+        }
+
+        if let Some(se) = batch_storage_err {
+            drop(wtxn);
             *needs_reopen = true;
             for sr in staged_replies {
-                sr.fail_with_storage(&commit_err);
+                sr.fail_with_storage(&se);
+            }
+            for reply in deferred_compacts {
+                let _ = reply.send(Err(clone_storage_error(&se)));
             }
             return;
         }
-        stats.record_commit(persisted_cmd_count);
-    } else {
-        drop(wtxn);
+
+        if any_disk_writes {
+            if let Err(commit_err) = wtxn.commit().map_err(map_commit_error) {
+                *needs_reopen = true;
+                for sr in staged_replies {
+                    sr.fail_with_storage(&commit_err);
+                }
+                for reply in deferred_compacts {
+                    let _ = reply.send(Err(clone_storage_error(&commit_err)));
+                }
+                return;
+            }
+            stats.record_commit(persisted_cmd_count);
+        } else {
+            drop(wtxn);
+        }
+
+        // Drop local Arc<Database> before any deferred storage compaction.
+        drop(db);
+
+        // Commit succeeded: apply staged memo updates and notify listeners strictly in batch order.
+        for sr in staged_replies {
+            match sr {
+                StagedReply::Optimistic { reply, outcome } => match outcome {
+                    Ok((mut changes, memo_pending)) => {
+                        if !memo_pending.is_empty() {
+                            let mut g = memo.write().unwrap_or_else(|e| e.into_inner());
+                            for (k, rec) in memo_pending {
+                                g.insert(k.clone(), rec.clone());
+                                changes.push(StoreChange {
+                                    key: k,
+                                    record: rec,
+                                    is_remote: false,
+                                });
+                            }
+                        }
+                        notify_listeners(listeners, metrics, &changes);
+                        let _ = reply.send(Ok(changes));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                },
+                StagedReply::ApplyRemote { reply, outcome } => {
+                    if let Ok(ref report) = outcome {
+                        notify_listeners(listeners, metrics, &report.changes);
+                    }
+                    let _ = reply.send(outcome);
+                }
+                StagedReply::ApplyPessimistic { reply, outcome } => {
+                    if let Ok(ref changes) = outcome {
+                        notify_listeners(listeners, metrics, changes);
+                    }
+                    let _ = reply.send(outcome);
+                }
+                StagedReply::UpdateFencing { reply, outcome } => {
+                    let _ = reply.send(outcome);
+                }
+                StagedReply::GcTombstones { reply, outcome } => {
+                    let _ = reply.send(outcome);
+                }
+                StagedReply::CompactDocs { reply, outcome } => {
+                    let _ = reply.send(outcome);
+                }
+                StagedReply::Flush { reply } => {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        }
     }
 
-    // Commit succeeded: apply staged memo updates and notify listeners strictly in batch order.
-    for sr in staged_replies {
-        match sr {
-            StagedReply::Optimistic { reply, outcome } => match outcome {
-                Ok((mut changes, memo_pending)) => {
-                    if !memo_pending.is_empty() {
-                        let mut g = memo.write().expect("memo lock poisoned");
-                        for (k, rec) in memo_pending {
-                            g.insert(k.clone(), rec.clone());
-                            changes.push(StoreChange {
-                                key: k,
-                                record: rec,
-                                is_remote: false,
-                            });
-                        }
-                    }
-                    notify_listeners(listeners, &changes);
-                    let _ = reply.send(Ok(changes));
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            },
-            StagedReply::ApplyRemote { reply, outcome } => {
-                if let Ok(ref report) = outcome {
-                    notify_listeners(listeners, &report.changes);
-                }
-                let _ = reply.send(outcome);
+    // Execute any deferred redb::Database::compact() calls under exclusive db_slot write lock.
+    if !deferred_compacts.is_empty() {
+        let compact_res = {
+            let mut db_guard = db_slot.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(db_mut) = Arc::get_mut(&mut *db_guard) {
+                db_mut.compact(CompactionMode::Maximum).map_err(|e| match e {
+                    redb::CompactionError::Storage(se) => map_storage_error(se),
+                    other => StoreError::Storage(format!("redb compact failed: {other}")),
+                })
+            } else {
+                Err(StoreError::Storage(
+                    "database handle busy during storage compaction".into(),
+                ))
             }
-            StagedReply::ApplyPessimistic { reply, outcome } => {
-                if let Ok(ref changes) = outcome {
-                    notify_listeners(listeners, changes);
-                }
-                let _ = reply.send(outcome);
-            }
-            StagedReply::UpdateFencing { reply, outcome } => {
-                let _ = reply.send(outcome);
-            }
+        };
+        for reply in deferred_compacts {
+            let res = match &compact_res {
+                Ok(v) => Ok(*v),
+                Err(e) => Err(clone_storage_error(e)),
+            };
+            let _ = reply.send(res);
         }
     }
 }
 
+type EncodedWrite = (String, Vec<u8>, Option<[u8; 32]>);
+
 struct StagedOptimistic<P: PeerId> {
-    encoded_writes: Vec<(String, Vec<u8>)>,
+    encoded_writes: Vec<EncodedWrite>,
     disk_changes: Vec<StoreChange<P>>,
     memo_pending: Vec<(Key, StoredRecord<P>)>,
 }
@@ -1331,10 +2315,22 @@ struct StagedOptimistic<P: PeerId> {
 fn stage_optimistic<P: PeerId>(
     table: &redb::Table<&str, &[u8]>,
     clock: &HlcClock<P>,
+    config: &StoreConfig,
+    metrics: &StoreMetricsInner,
     ops: &[OptimisticOp],
 ) -> Result<StagedOptimistic<P>, StoreError> {
+    let mut total_bytes = 0usize;
+    for op in ops {
+        config.validate_key_len(op.key(), metrics)?;
+        config.validate_value_len(op.value_len(), metrics)?;
+        total_bytes = total_bytes
+            .saturating_add(op.key().as_bytes().len())
+            .saturating_add(op.value_len());
+    }
+    config.validate_txn_limits(ops.len(), total_bytes, metrics)?;
+
     let mut overlay: BTreeMap<String, StoredRecord<P>> = BTreeMap::new();
-    let mut encoded_writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut encoded_writes: Vec<EncodedWrite> = Vec::new();
     let mut disk_changes: Vec<StoreChange<P>> = Vec::new();
     let mut memo_pending: Vec<(Key, StoredRecord<P>)> = Vec::new();
 
@@ -1354,8 +2350,9 @@ fn stage_optimistic<P: PeerId>(
                     },
                 };
                 let encoded = encode_record(&rec)?;
+                let fp = Some(record_fingerprint(&rec));
                 overlay.insert(key.as_str().to_string(), rec.clone());
-                encoded_writes.push((key.as_str().to_string(), encoded));
+                encoded_writes.push((key.as_str().to_string(), encoded, fp));
                 disk_changes.push(StoreChange {
                     key: key.clone(),
                     record: rec,
@@ -1375,8 +2372,9 @@ fn stage_optimistic<P: PeerId>(
                     },
                 };
                 let encoded = encode_record(&rec)?;
+                let fp = Some(record_fingerprint(&rec));
                 overlay.insert(key.as_str().to_string(), rec.clone());
-                encoded_writes.push((key.as_str().to_string(), encoded));
+                encoded_writes.push((key.as_str().to_string(), encoded, fp));
                 disk_changes.push(StoreChange {
                     key: key.clone(),
                     record: rec,
@@ -1393,6 +2391,14 @@ fn stage_optimistic<P: PeerId>(
                     hlc,
                     value.clone(),
                 );
+                if mv.context.clocks.len() > config.max_vv_entries {
+                    metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
+                    return Err(StoreError::LimitExceeded {
+                        kind: "mv_version_vector",
+                        actual: mv.context.clocks.len(),
+                        limit: config.max_vv_entries,
+                    });
+                }
                 let rec = StoredRecord {
                     key: key.clone(),
                     value: RecordValue::MvRegister(mv),
@@ -1404,8 +2410,9 @@ fn stage_optimistic<P: PeerId>(
                     },
                 };
                 let encoded = encode_record(&rec)?;
+                let fp = Some(record_fingerprint(&rec));
                 overlay.insert(key.as_str().to_string(), rec.clone());
-                encoded_writes.push((key.as_str().to_string(), encoded));
+                encoded_writes.push((key.as_str().to_string(), encoded, fp));
                 disk_changes.push(StoreChange {
                     key: key.clone(),
                     record: rec,
@@ -1416,6 +2423,7 @@ fn stage_optimistic<P: PeerId>(
                 let existing = read_existing_record::<P>(table, &overlay, key)?;
                 let base_doc = existing.as_ref().and_then(|r| r.value.as_doc());
                 let (merged, changed) = merge_doc_updates(base_doc, update)?;
+                config.validate_value_len(merged.len(), metrics)?;
                 if changed {
                     let hlc = clock.now();
                     let rec = StoredRecord {
@@ -1429,8 +2437,9 @@ fn stage_optimistic<P: PeerId>(
                         },
                     };
                     let encoded = encode_record(&rec)?;
+                    let fp = Some(record_fingerprint(&rec));
                     overlay.insert(key.as_str().to_string(), rec.clone());
-                    encoded_writes.push((key.as_str().to_string(), encoded));
+                    encoded_writes.push((key.as_str().to_string(), encoded, fp));
                     disk_changes.push(StoreChange {
                         key: key.clone(),
                         record: rec,
@@ -1452,7 +2461,7 @@ fn stage_optimistic<P: PeerId>(
                 };
                 let encoded = encode_record(&rec)?;
                 overlay.insert(key.as_str().to_string(), rec.clone());
-                encoded_writes.push((key.as_str().to_string(), encoded));
+                encoded_writes.push((key.as_str().to_string(), encoded, None));
                 disk_changes.push(StoreChange {
                     key: key.clone(),
                     record: rec,
@@ -1473,7 +2482,7 @@ fn stage_optimistic<P: PeerId>(
                 };
                 let encoded = encode_record(&rec)?;
                 overlay.insert(key.as_str().to_string(), rec.clone());
-                encoded_writes.push((key.as_str().to_string(), encoded));
+                encoded_writes.push((key.as_str().to_string(), encoded, None));
                 disk_changes.push(StoreChange {
                     key: key.clone(),
                     record: rec,
@@ -1519,7 +2528,7 @@ fn stage_optimistic<P: PeerId>(
 }
 
 struct StagedRemote<P: PeerId> {
-    encoded_writes: Vec<(String, Vec<u8>)>,
+    encoded_writes: Vec<EncodedWrite>,
     new_max_token: u64,
     report: ApplyReport<P>,
 }
@@ -1527,6 +2536,8 @@ struct StagedRemote<P: PeerId> {
 fn stage_apply_remote<P: PeerId>(
     table: &redb::Table<&str, &[u8]>,
     clock: &HlcClock<P>,
+    config: &StoreConfig,
+    metrics: &StoreMetricsInner,
     records: Vec<StoredRecord<P>>,
     current_max_token: u64,
 ) -> Result<StagedRemote<P>, StoreError> {
@@ -1542,8 +2553,14 @@ fn stage_apply_remote<P: PeerId>(
         });
     }
 
+    let mut total_bytes = 0usize;
+    for rec in &records {
+        total_bytes = total_bytes.saturating_add(config.validate_record_size(rec, metrics)?);
+    }
+    config.validate_txn_limits(records.len(), total_bytes, metrics)?;
+
     let mut overlay: BTreeMap<String, StoredRecord<P>> = BTreeMap::new();
-    let mut encoded_writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut encoded_writes: Vec<EncodedWrite> = Vec::new();
     let mut rejected_future_clock = 0usize;
     let mut kept_local = 0usize;
     let mut pending_writes: Vec<(Key, StoredRecord<P>)> = Vec::new();
@@ -1570,8 +2587,9 @@ fn stage_apply_remote<P: PeerId>(
                 RecordValue::Scalar(_) => match merge_lww(existing.as_ref(), incoming) {
                     MergeDecision::Accept(winner) => {
                         let encoded = encode_record(&winner)?;
+                        let fp = Some(record_fingerprint(&winner));
                         overlay.insert(winner.key.as_str().to_string(), winner.clone());
-                        encoded_writes.push((winner.key.as_str().to_string(), encoded));
+                        encoded_writes.push((winner.key.as_str().to_string(), encoded, fp));
                         pending_writes.push((winner.key.clone(), winner));
                     }
                     MergeDecision::KeepLocal => {
@@ -1583,7 +2601,16 @@ fn stage_apply_remote<P: PeerId>(
                 },
                 RecordValue::MvRegister(inc_mv) => {
                     let local_mv = existing.as_ref().and_then(|r| r.value.as_mv());
-                    let (merged_mv, changed) = merge_mv_register(local_mv, inc_mv);
+                    let (mut merged_mv, changed) = merge_mv_register(local_mv, inc_mv);
+                    merged_mv.enforce_sibling_limit(config.max_mv_siblings);
+                    if merged_mv.context.clocks.len() > config.max_vv_entries {
+                        metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
+                        return Err(StoreError::LimitExceeded {
+                            kind: "mv_version_vector",
+                            actual: merged_mv.context.clocks.len(),
+                            limit: config.max_vv_entries,
+                        });
+                    }
                     if changed {
                         let merged_rec = StoredRecord {
                             key: incoming.key.clone(),
@@ -1591,8 +2618,9 @@ fn stage_apply_remote<P: PeerId>(
                             meta: incoming.meta,
                         };
                         let encoded = encode_record(&merged_rec)?;
+                        let fp = Some(record_fingerprint(&merged_rec));
                         overlay.insert(merged_rec.key.as_str().to_string(), merged_rec.clone());
-                        encoded_writes.push((merged_rec.key.as_str().to_string(), encoded));
+                        encoded_writes.push((merged_rec.key.as_str().to_string(), encoded, fp));
                         pending_writes.push((merged_rec.key.clone(), merged_rec));
                     } else {
                         kept_local += 1;
@@ -1616,6 +2644,7 @@ fn stage_apply_remote<P: PeerId>(
                 };
                 let base_doc = existing.as_ref().and_then(|r| r.value.as_doc());
                 let (merged_bytes, changed) = merge_doc_updates(base_doc, inc_bytes)?;
+                config.validate_value_len(merged_bytes.len(), metrics)?;
                 if changed {
                     let merged_rec = StoredRecord {
                         key: incoming.key.clone(),
@@ -1623,15 +2652,15 @@ fn stage_apply_remote<P: PeerId>(
                         meta: incoming.meta,
                     };
                     let encoded = encode_record(&merged_rec)?;
+                    let fp = Some(record_fingerprint(&merged_rec));
                     overlay.insert(merged_rec.key.as_str().to_string(), merged_rec.clone());
-                    encoded_writes.push((merged_rec.key.as_str().to_string(), encoded));
+                    encoded_writes.push((merged_rec.key.as_str().to_string(), encoded, fp));
                     pending_writes.push((merged_rec.key.clone(), merged_rec));
                 } else {
                     kept_local += 1;
                 }
             }
             KeyPrefix::Sync => {
-                // Pessimistic path: NEVER CRDT-merge! Strictly order by fencing_token.
                 let inc_token = incoming.meta.fencing_token.unwrap_or(0);
                 if let Some(cur) = existing {
                     let cur_token = cur.meta.fencing_token.unwrap_or(0);
@@ -1655,8 +2684,9 @@ fn stage_apply_remote<P: PeerId>(
                     max_seen_token = inc_token;
                 }
                 let encoded = encode_record(&incoming)?;
+                let fp = Some(record_fingerprint(&incoming));
                 overlay.insert(incoming.key.as_str().to_string(), incoming.clone());
-                encoded_writes.push((incoming.key.as_str().to_string(), encoded));
+                encoded_writes.push((incoming.key.as_str().to_string(), encoded, fp));
                 pending_writes.push((incoming.key.clone(), incoming));
             }
             KeyPrefix::Locl | KeyPrefix::Memo => {
@@ -1686,7 +2716,7 @@ fn stage_apply_remote<P: PeerId>(
 }
 
 struct StagedPessimistic<P: PeerId> {
-    encoded_writes: Vec<(String, Vec<u8>)>,
+    encoded_writes: Vec<EncodedWrite>,
     new_max_token: u64,
     changes: Vec<StoreChange<P>>,
 }
@@ -1694,6 +2724,8 @@ struct StagedPessimistic<P: PeerId> {
 fn stage_apply_pessimistic<P: PeerId>(
     table: &redb::Table<&str, &[u8]>,
     clock: &HlcClock<P>,
+    config: &StoreConfig,
+    metrics: &StoreMetricsInner,
     changeset: &Changeset<P>,
     current_max_token: u64,
 ) -> Result<StagedPessimistic<P>, StoreError> {
@@ -1704,6 +2736,7 @@ fn stage_apply_pessimistic<P: PeerId>(
             txn_mode: "PessimisticChangeset",
         });
     }
+    let mut total_bytes = 0usize;
     for op in &changeset.ops {
         let key = op.key();
         if key.prefix() != KeyPrefix::Sync {
@@ -1719,10 +2752,20 @@ fn stage_apply_pessimistic<P: PeerId>(
                 prefix: changeset.prefix.as_str().to_string(),
             });
         }
+        config.validate_key_len(key, metrics)?;
+        let vlen = match op {
+            ChangesetOp::Set { value, .. } => value.len(),
+            ChangesetOp::Delete { .. } => 0,
+        };
+        config.validate_value_len(vlen, metrics)?;
+        total_bytes = total_bytes
+            .saturating_add(key.as_bytes().len())
+            .saturating_add(vlen);
     }
+    config.validate_txn_limits(changeset.ops.len(), total_bytes, metrics)?;
 
     let mut overlay: BTreeMap<String, StoredRecord<P>> = BTreeMap::new();
-    let mut encoded_writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut encoded_writes: Vec<EncodedWrite> = Vec::new();
     let mut changes = Vec::new();
     let local_ms = clock.local_now_ms();
     let is_remote = &changeset.proposer != clock.peer_id();
@@ -1743,7 +2786,6 @@ fn stage_apply_pessimistic<P: PeerId>(
             }
             if changeset.fencing_token == cur_token {
                 if existing.value == RecordValue::Scalar(new_val.clone()) {
-                    // Idempotent replay of exact same changeset
                     continue;
                 } else {
                     return Err(StoreError::PessimisticDivergence {
@@ -1764,8 +2806,9 @@ fn stage_apply_pessimistic<P: PeerId>(
             },
         };
         let encoded = encode_record(&rec)?;
+        let fp = Some(record_fingerprint(&rec));
         overlay.insert(key.as_str().to_string(), rec.clone());
-        encoded_writes.push((key.as_str().to_string(), encoded));
+        encoded_writes.push((key.as_str().to_string(), encoded, fp));
         changes.push(StoreChange {
             key: key.clone(),
             record: rec,
@@ -1779,4 +2822,141 @@ fn stage_apply_pessimistic<P: PeerId>(
         new_max_token,
         changes,
     })
+}
+
+fn stage_gc_tombstones<P: PeerId>(
+    table: &redb::Table<&str, &[u8]>,
+    metrics: &StoreMetricsInner,
+    cutoff_hlc: HlcTimestamp,
+) -> Result<(Vec<String>, TombstoneGcReport), StoreError> {
+    let mut scanned = 0usize;
+    let mut to_remove = Vec::new();
+    for item in table.iter().map_err(map_storage_error)? {
+        let (k_guard, v_guard) = item.map_err(map_storage_error)?;
+        let k_str = k_guard.value();
+        let rec = match decode_record::<P>(k_str, v_guard.value()) {
+            Ok(r) => r,
+            Err(e) => {
+                metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                warn!(key = k_str, error = %e, "skipping corrupt record during tombstone GC");
+                continue;
+            }
+        };
+        if !matches!(rec.key.prefix(), KeyPrefix::Crdt | KeyPrefix::Sync) {
+            continue;
+        }
+        scanned += 1;
+        let is_expired_tombstone = match &rec.value {
+            RecordValue::Scalar(ValueOrTombstone::Tombstone) => rec.meta.hlc <= cutoff_hlc,
+            RecordValue::MvRegister(mv) => {
+                !mv.siblings.is_empty()
+                    && mv.siblings.iter().all(|s| s.value.is_tombstone() && s.hlc <= cutoff_hlc)
+            }
+            _ => false,
+        };
+        if is_expired_tombstone {
+            to_remove.push(k_str.to_string());
+        }
+    }
+    let removed = to_remove.len();
+    Ok((
+        to_remove,
+        TombstoneGcReport {
+            scanned,
+            removed,
+            cutoff_hlc,
+        },
+    ))
+}
+
+fn stage_compact_docs<P: PeerId>(
+    table: &redb::Table<&str, &[u8]>,
+    metrics: &StoreMetricsInner,
+) -> Result<(Vec<(String, Vec<u8>, [u8; 32])>, DocCompactReport), StoreError> {
+    let mut scanned = 0usize;
+    let mut compacted = 0usize;
+    let mut bytes_before = 0u64;
+    let mut bytes_after = 0u64;
+    let mut updates = Vec::new();
+
+    for item in table.range("docs:"..).map_err(map_storage_error)? {
+        let (k_guard, v_guard) = item.map_err(map_storage_error)?;
+        let k_str = k_guard.value();
+        if !k_str.starts_with("docs:") {
+            break;
+        }
+        let mut rec = match decode_record::<P>(k_str, v_guard.value()) {
+            Ok(r) => r,
+            Err(e) => {
+                metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                warn!(key = k_str, error = %e, "skipping corrupt record during compact_docs");
+                continue;
+            }
+        };
+        let Some(doc_bytes) = rec.value.as_doc() else {
+            continue;
+        };
+        scanned += 1;
+        bytes_before = bytes_before.saturating_add(doc_bytes.len() as u64);
+        match compact_doc_snapshot(doc_bytes) {
+            Ok(new_bytes) => {
+                bytes_after = bytes_after.saturating_add(new_bytes.len() as u64);
+                if new_bytes != doc_bytes {
+                    rec.value = RecordValue::Doc(new_bytes);
+                    let encoded = encode_record(&rec)?;
+                    let fp = record_fingerprint(&rec);
+                    updates.push((k_str.to_string(), encoded, fp));
+                    compacted += 1;
+                }
+            }
+            Err(e) => {
+                metrics.corrupt_records_skipped.fetch_add(1, Ordering::Relaxed);
+                bytes_after = bytes_after.saturating_add(doc_bytes.len() as u64);
+                warn!(key = k_str, error = %e, "skipping corrupt y-octo doc during compact_docs");
+            }
+        }
+    }
+    Ok((
+        updates,
+        DocCompactReport {
+            scanned,
+            compacted,
+            bytes_before,
+            bytes_after,
+        },
+    ))
+}
+
+/// Raw diagnostic helper to write arbitrary bytes to `RECORDS_TABLE` for corruption-isolation testing.
+#[cfg(test)]
+pub(crate) fn inject_corrupt_record_for_test<P: PeerId>(
+    store: &KvStore<P>,
+    key: &str,
+    raw_bytes: &[u8],
+) -> Result<(), StoreError> {
+    let db = Arc::clone(&store.db.read().unwrap_or_else(|e| e.into_inner()));
+    let wtxn = db.begin_write().map_err(map_txn_error)?;
+    {
+        let mut table = wtxn.open_table(RECORDS_TABLE).map_err(map_table_error)?;
+        table.insert(key, raw_bytes).map_err(map_storage_error)?;
+    }
+    wtxn.commit().map_err(map_commit_error)?;
+    Ok(())
+}
+
+/// Raw diagnostic helper to overwrite `schema_version` in `META_TABLE` for upgrade-guard testing.
+#[cfg(test)]
+pub(crate) fn write_schema_version_for_test<P: PeerId>(
+    store: &KvStore<P>,
+    version: u32,
+) -> Result<(), StoreError> {
+    let db = Arc::clone(&store.db.read().unwrap_or_else(|e| e.into_inner()));
+    let wtxn = db.begin_write().map_err(map_txn_error)?;
+    {
+        let mut meta = wtxn.open_table(META_TABLE).map_err(map_table_error)?;
+        meta.insert(SCHEMA_VERSION_KEY, version.to_be_bytes().as_slice())
+            .map_err(map_storage_error)?;
+    }
+    wtxn.commit().map_err(map_commit_error)?;
+    Ok(())
 }

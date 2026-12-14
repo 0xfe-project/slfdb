@@ -61,18 +61,48 @@ pub fn compact_doc_snapshot(doc_bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
         .map_err(|e| CodecError::YOcto(e.to_string()))
 }
 
-/// Compute a canonical BLAKE3 fingerprint for a Yjs V1 document based on its StateVector and DeleteSet
-/// so that identical merged documents produce the same hash regardless of update arrival order.
+/// Compute a canonical, version-stable BLAKE3 fingerprint for a Yjs V1 document based on its
+/// sorted StateVector and sorted DeleteSet clock ranges (never relying on Rust `Debug` output),
+/// so identical merged documents produce the same hash regardless of update arrival order or
+/// `HashMap` iteration order.
 pub fn doc_canonical_fingerprint(doc_bytes: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    if let Ok(sv) = encode_doc_state_vector(doc_bytes) {
-        hasher.update(&(sv.len() as u32).to_be_bytes());
-        hasher.update(&sv);
-    }
     if let Ok(doc) = y_octo::Doc::try_from_binary_v1(doc_bytes) {
+        hasher.update(b"slfdb-doc-fp-v1");
+
+        // Deterministic StateVector encoding: sorted by client id ascending.
+        let sv = doc.get_state_vector();
+        let mut sv_entries: Vec<(u64, u64)> = sv.iter().map(|(&c, &clk)| (c, clk)).collect();
+        sv_entries.sort_unstable_by_key(|(c, _)| *c);
+        hasher.update(&(sv_entries.len() as u64).to_be_bytes());
+        for (client, clock) in sv_entries {
+            hasher.update(&client.to_be_bytes());
+            hasher.update(&clock.to_be_bytes());
+        }
+
+        // Deterministic DeleteSet encoding: sorted by client id ascending, then canonical ranges.
         let ds = doc.get_delete_sets();
-        hasher.update(format!("{ds:?}").as_bytes());
+        let mut ds_entries: Vec<(u64, Vec<(u64, u64)>)> = ds
+            .iter()
+            .filter(|(_, ranges)| !ranges.is_empty())
+            .map(|(&client, ranges)| {
+                let mut rs: Vec<(u64, u64)> = ranges.into_iter().map(|r| (r.start, r.end)).collect();
+                rs.sort_unstable();
+                (client, rs)
+            })
+            .collect();
+        ds_entries.sort_unstable_by_key(|(c, _)| *c);
+        hasher.update(&(ds_entries.len() as u64).to_be_bytes());
+        for (client, ranges) in ds_entries {
+            hasher.update(&client.to_be_bytes());
+            hasher.update(&(ranges.len() as u64).to_be_bytes());
+            for (start, end) in ranges {
+                hasher.update(&start.to_be_bytes());
+                hasher.update(&end.to_be_bytes());
+            }
+        }
     } else {
+        hasher.update(b"slfdb-doc-raw-v1");
         hasher.update(doc_bytes);
     }
     *hasher.finalize().as_bytes()

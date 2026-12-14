@@ -33,6 +33,14 @@ pub enum StoreError {
     Storage(String),
     #[error("single-writer actor closed")]
     ActorClosed,
+    #[error("unsupported database schema version {found} (max supported: {supported})")]
+    SchemaVersionMismatch { found: u32, supported: u32 },
+    #[error("{kind} limit exceeded: {actual} > {limit}")]
+    LimitExceeded {
+        kind: &'static str,
+        actual: usize,
+        limit: usize,
+    },
 }
 
 impl StoreError {
