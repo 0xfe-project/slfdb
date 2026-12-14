@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -201,6 +201,7 @@ impl RangeFingerprint {
 pub struct ApplyReport<P: PeerId> {
     pub changes: Vec<StoreChange<P>>,
     pub rejected_future_clock: usize,
+    pub rejected_stale_gc: usize,
     pub kept_local: usize,
 }
 
@@ -219,6 +220,34 @@ pub struct DocCompactReport {
     pub compacted: usize,
     pub bytes_before: u64,
     pub bytes_after: u64,
+}
+
+/// Report returned by `export_snapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotExportReport {
+    pub exported_records: usize,
+    pub corrupt_records_skipped: usize,
+    pub bytes_written: u64,
+}
+
+/// On-disk storage size and tombstone ratio statistics returned by `storage_stats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    pub total_records: usize,
+    pub live_records: usize,
+    pub tombstone_records: usize,
+    pub corrupt_records: usize,
+    pub db_bytes: u64,
+}
+
+impl StorageStats {
+    pub fn tombstone_ratio(&self) -> f64 {
+        if self.total_records == 0 {
+            0.0
+        } else {
+            self.tombstone_records as f64 / self.total_records as f64
+        }
+    }
 }
 
 /// Bounded LRU cache for ephemeral `memo:` keys with ordered prefix scanning.
@@ -847,6 +876,8 @@ pub struct StoreMetrics {
     pub listener_count: usize,
     pub corrupt_records_skipped: u64,
     pub limit_rejections: u64,
+    pub rejected_future_clock: u64,
+    pub rejected_stale_gc: u64,
     pub listener_panics: u64,
     pub writer_panics: u64,
 }
@@ -882,6 +913,8 @@ impl WriterStatsInner {
 struct StoreMetricsInner {
     corrupt_records_skipped: AtomicU64,
     limit_rejections: AtomicU64,
+    rejected_future_clock: AtomicU64,
+    rejected_stale_gc: AtomicU64,
     listener_panics: AtomicU64,
     writer_panics: AtomicU64,
 }
@@ -907,6 +940,7 @@ impl<P: PeerId> Drop for WriterHandle<P> {
 }
 
 type DbReopener = Arc<dyn Fn() -> Result<Database, StoreError> + Send + Sync>;
+type DbSizeFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 type ListenerMap<P> = RwLock<BTreeMap<ListenerId, ChangeListener<P>>>;
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -930,6 +964,7 @@ pub struct KvStore<P: PeerId> {
     metrics: Arc<StoreMetricsInner>,
     in_flight: Arc<AtomicUsize>,
     write_started: Arc<Notify>,
+    db_size_fn: Option<DbSizeFn>,
 }
 
 impl<P: PeerId> Clone for KvStore<P> {
@@ -946,6 +981,7 @@ impl<P: PeerId> Clone for KvStore<P> {
             metrics: Arc::clone(&self.metrics),
             in_flight: Arc::clone(&self.in_flight),
             write_started: Arc::clone(&self.write_started),
+            db_size_fn: self.db_size_fn.as_ref().map(Arc::clone),
         }
     }
 }
@@ -961,9 +997,13 @@ impl<P: PeerId> KvStore<P> {
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let path_buf = path.as_ref().to_path_buf();
+        let size_path = path_buf.clone();
         let db = Database::create(&path_buf).map_err(map_db_error)?;
         let reopener: DbReopener = Arc::new(move || Database::create(&path_buf).map_err(map_db_error));
-        Self::from_database_with_reopener(db, Some(reopener), clock, config)
+        let db_size_fn: DbSizeFn = Arc::new(move || {
+            std::fs::metadata(&size_path).map(|m| m.len()).unwrap_or(0)
+        });
+        Self::from_database_with_reopener(db, Some(reopener), Some(db_size_fn), clock, config)
     }
 
     pub fn open_in_memory(clock: Arc<HlcClock<P>>) -> Result<Self, StoreError> {
@@ -990,6 +1030,7 @@ impl<P: PeerId> KvStore<P> {
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let shared = Arc::new(backend);
+        let shared_for_size = Arc::clone(&shared);
         let db = Database::builder()
             .create_with_backend(RedbBackendAdapter(Arc::clone(&shared)))
             .map_err(map_db_error)?;
@@ -998,12 +1039,14 @@ impl<P: PeerId> KvStore<P> {
                 .create_with_backend(RedbBackendAdapter(Arc::clone(&shared)))
                 .map_err(map_db_error)
         });
-        Self::from_database_with_reopener(db, Some(reopener), clock, config)
+        let db_size_fn: DbSizeFn = Arc::new(move || shared_for_size.len().unwrap_or(0));
+        Self::from_database_with_reopener(db, Some(reopener), Some(db_size_fn), clock, config)
     }
 
     fn from_database_with_reopener(
         db: Database,
         reopener: Option<DbReopener>,
+        db_size_fn: Option<DbSizeFn>,
         clock: Arc<HlcClock<P>>,
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
@@ -1182,6 +1225,7 @@ impl<P: PeerId> KvStore<P> {
             metrics,
             in_flight,
             write_started,
+            db_size_fn,
         })
     }
 
@@ -1234,6 +1278,8 @@ impl<P: PeerId> KvStore<P> {
             listener_count,
             corrupt_records_skipped: self.metrics.corrupt_records_skipped.load(Ordering::Relaxed),
             limit_rejections: self.metrics.limit_rejections.load(Ordering::Relaxed),
+            rejected_future_clock: self.metrics.rejected_future_clock.load(Ordering::Relaxed),
+            rejected_stale_gc: self.metrics.rejected_stale_gc.load(Ordering::Relaxed),
             listener_panics: self.metrics.listener_panics.load(Ordering::Relaxed),
             writer_panics: self.metrics.writer_panics.load(Ordering::Relaxed),
         }
@@ -1573,6 +1619,146 @@ impl<P: PeerId> KvStore<P> {
 
     pub fn tombstone_gc_watermark(&self) -> Result<HlcTimestamp, StoreError> {
         self.begin_read()?.tombstone_gc_watermark()
+    }
+
+    /// Compute on-disk database size and record / tombstone counts from a lock-free read snapshot.
+    pub fn storage_stats(&self) -> Result<StorageStats, StoreError> {
+        let db = self.db.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let read_txn = db.begin_read().map_err(map_txn_error)?;
+        let mut total_records = 0usize;
+        let mut live_records = 0usize;
+        let mut tombstone_records = 0usize;
+        let mut corrupt_records = 0usize;
+
+        match read_txn.open_table(RECORDS_TABLE) {
+            Ok(table) => {
+                for item in table.iter().map_err(map_storage_error)? {
+                    let (k_guard, v_guard) = item.map_err(map_storage_error)?;
+                    total_records += 1;
+                    match decode_record::<P>(k_guard.value(), v_guard.value()) {
+                        Ok(rec) => {
+                            let is_tombstone = match &rec.value {
+                                RecordValue::Scalar(ValueOrTombstone::Tombstone) => true,
+                                RecordValue::MvRegister(mv) => {
+                                    !mv.siblings.is_empty()
+                                        && mv.siblings.iter().all(|s| s.value.is_tombstone())
+                                }
+                                _ => false,
+                            };
+                            if is_tombstone {
+                                tombstone_records += 1;
+                            } else {
+                                live_records += 1;
+                            }
+                        }
+                        Err(_) => {
+                            corrupt_records += 1;
+                        }
+                    }
+                }
+            }
+            Err(TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(map_table_error(e)),
+        }
+
+        let db_bytes = self.db_size_fn.as_ref().map(|f| f()).unwrap_or(0);
+        Ok(StorageStats {
+            total_records,
+            live_records,
+            tombstone_records,
+            corrupt_records,
+            db_bytes,
+        })
+    }
+
+    /// Export a clean online snapshot of this store to a new redb file at `dest_path`,
+    /// skipping any corrupt records (recording them in the report and metrics).
+    pub fn export_snapshot(
+        &self,
+        dest_path: impl AsRef<Path>,
+    ) -> Result<SnapshotExportReport, StoreError> {
+        let dest_path = dest_path.as_ref();
+        let db = self.db.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let read_txn = db.begin_read().map_err(map_txn_error)?;
+
+        let mut exported_records = 0usize;
+        let mut corrupt_records_skipped = 0usize;
+
+        let dest_db = Database::create(dest_path).map_err(map_db_error)?;
+        let write_txn = dest_db.begin_write().map_err(map_txn_error)?;
+        {
+            let mut dest_records = write_txn.open_table(RECORDS_TABLE).map_err(map_table_error)?;
+            let mut dest_fps = write_txn
+                .open_table(FINGERPRINTS_TABLE)
+                .map_err(map_table_error)?;
+            let mut dest_meta = write_txn.open_table(META_TABLE).map_err(map_table_error)?;
+
+            match read_txn.open_table(RECORDS_TABLE) {
+                Ok(src_records) => {
+                    for item in src_records.iter().map_err(map_storage_error)? {
+                        let (k_guard, v_guard) = item.map_err(map_storage_error)?;
+                        let k_str = k_guard.value();
+                        let raw = v_guard.value();
+                        match decode_record::<P>(k_str, raw) {
+                            Ok(rec) => {
+                                dest_records
+                                    .insert(k_str, raw)
+                                    .map_err(map_storage_error)?;
+                                if rec.key.is_synced() {
+                                    let fp = record_fingerprint(&rec);
+                                    dest_fps
+                                        .insert(k_str, fp.as_slice())
+                                        .map_err(map_storage_error)?;
+                                }
+                                exported_records += 1;
+                            }
+                            Err(e) => {
+                                corrupt_records_skipped += 1;
+                                self.metrics
+                                    .corrupt_records_skipped
+                                    .fetch_add(1, Ordering::Relaxed);
+                                warn!(
+                                    key = k_str,
+                                    error = %e,
+                                    "skipping corrupt record during export_snapshot"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(TableError::TableDoesNotExist(_)) => {}
+                Err(e) => return Err(map_table_error(e)),
+            }
+
+            match read_txn.open_table(META_TABLE) {
+                Ok(src_meta) => {
+                    for item in src_meta.iter().map_err(map_storage_error)? {
+                        let (k_guard, v_guard) = item.map_err(map_storage_error)?;
+                        dest_meta
+                            .insert(k_guard.value(), v_guard.value())
+                            .map_err(map_storage_error)?;
+                    }
+                }
+                Err(TableError::TableDoesNotExist(_)) => {}
+                Err(e) => return Err(map_table_error(e)),
+            }
+            // Ensure schema_version is present in exported snapshot.
+            dest_meta
+                .insert(
+                    SCHEMA_VERSION_KEY,
+                    CURRENT_SCHEMA_VERSION.to_be_bytes().as_slice(),
+                )
+                .map_err(map_storage_error)?;
+        }
+        write_txn.commit().map_err(map_commit_error)?;
+        drop(dest_db);
+
+        let bytes_written = std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+        Ok(SnapshotExportReport {
+            exported_records,
+            corrupt_records_skipped,
+            bytes_written,
+        })
     }
 }
 
@@ -1929,7 +2115,15 @@ fn execute_batch<P: PeerId>(
                         }
                     }
                     WriteCmd::ApplyRemoteRecords { records, reply } => {
-                        match stage_apply_remote(&table, clock, config, metrics, records, batch_max_token) {
+                        match stage_apply_remote(
+                            &table,
+                            clock,
+                            config,
+                            metrics,
+                            records,
+                            batch_max_token,
+                            batch_gc_watermark,
+                        ) {
                             Ok(staged) => {
                                 let mut wrote = false;
                                 for (k, bytes, fp_opt) in &staged.encoded_writes {
@@ -2540,6 +2734,7 @@ fn stage_apply_remote<P: PeerId>(
     metrics: &StoreMetricsInner,
     records: Vec<StoredRecord<P>>,
     current_max_token: u64,
+    tombstone_gc_watermark: u64,
 ) -> Result<StagedRemote<P>, StoreError> {
     if records.is_empty() {
         return Ok(StagedRemote {
@@ -2548,6 +2743,7 @@ fn stage_apply_remote<P: PeerId>(
             report: ApplyReport {
                 changes: Vec::new(),
                 rejected_future_clock: 0,
+                rejected_stale_gc: 0,
                 kept_local: 0,
             },
         });
@@ -2562,6 +2758,7 @@ fn stage_apply_remote<P: PeerId>(
     let mut overlay: BTreeMap<String, StoredRecord<P>> = BTreeMap::new();
     let mut encoded_writes: Vec<EncodedWrite> = Vec::new();
     let mut rejected_future_clock = 0usize;
+    let mut rejected_stale_gc = 0usize;
     let mut kept_local = 0usize;
     let mut pending_writes: Vec<(Key, StoredRecord<P>)> = Vec::new();
     let mut max_seen_token = current_max_token;
@@ -2575,12 +2772,25 @@ fn stage_apply_remote<P: PeerId>(
         if matches!(incoming.key.prefix(), KeyPrefix::Crdt | KeyPrefix::Docs) {
             if clock.update_with_remote(incoming.meta.hlc).is_err() {
                 rejected_future_clock += 1;
+                metrics.rejected_future_clock.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
         }
 
         incoming.meta.updated_at_local_ms = clock.local_now_ms();
         let existing = read_existing_record::<P>(table, &overlay, &incoming.key)?;
+
+        // Anti-resurrection guard: reject stale remote records at or below the tombstone GC
+        // watermark when the key does not exist locally (it may have been deleted and GC'd).
+        if tombstone_gc_watermark > 0
+            && existing.is_none()
+            && matches!(incoming.key.prefix(), KeyPrefix::Crdt | KeyPrefix::Sync)
+            && incoming.meta.hlc.ntp64 <= tombstone_gc_watermark
+        {
+            rejected_stale_gc += 1;
+            metrics.rejected_stale_gc.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
 
         match incoming.key.prefix() {
             KeyPrefix::Crdt => match &incoming.value {
@@ -2597,6 +2807,7 @@ fn stage_apply_remote<P: PeerId>(
                     }
                     MergeDecision::RejectedFutureClock { .. } => {
                         rejected_future_clock += 1;
+                        metrics.rejected_future_clock.fetch_add(1, Ordering::Relaxed);
                     }
                 },
                 RecordValue::MvRegister(inc_mv) => {
@@ -2710,6 +2921,7 @@ fn stage_apply_remote<P: PeerId>(
         report: ApplyReport {
             changes,
             rejected_future_clock,
+            rejected_stale_gc,
             kept_local,
         },
     })

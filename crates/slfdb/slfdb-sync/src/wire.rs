@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use serde::{Deserialize, Serialize};
 use slfdb_core::{
@@ -322,10 +322,34 @@ pub fn encode_to_frames(
     Ok(frames)
 }
 
-/// Decompress a reassembled `zstd` payload and deserialize `SyncMessage` via `postcard`.
+/// Default maximum decompressed frame payload size (32 MiB) to guard against zstd decompression bombs.
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Decompress a reassembled `zstd` payload with the default maximum output size guard
+/// and deserialize `SyncMessage` via `postcard`.
 pub fn decode_from_compressed(compressed: &[u8]) -> Result<SyncMessage, SyncError> {
-    let raw = zstd::stream::decode_all(Cursor::new(compressed))
+    decode_from_compressed_with_limit(compressed, DEFAULT_MAX_DECOMPRESSED_BYTES)
+}
+
+/// Decompress a reassembled `zstd` payload with an explicit maximum decompressed byte limit,
+/// preventing OOM from decompression bombs.
+pub fn decode_from_compressed_with_limit(
+    compressed: &[u8],
+    max_decompressed_bytes: usize,
+) -> Result<SyncMessage, SyncError> {
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+        .map_err(|e| SyncError::InvalidFrame(format!("zstd decode init: {e}")))?;
+    let limit_plus_one = (max_decompressed_bytes as u64).saturating_add(1);
+    let mut limited = decoder.take(limit_plus_one);
+    let mut raw = Vec::new();
+    limited
+        .read_to_end(&mut raw)
         .map_err(|e| SyncError::InvalidFrame(format!("zstd decode: {e}")))?;
+    if raw.len() > max_decompressed_bytes {
+        return Err(SyncError::InvalidFrame(format!(
+            "decompressed payload exceeds max limit ({max_decompressed_bytes} bytes)"
+        )));
+    }
     postcard::from_bytes(&raw)
         .map_err(|e| SyncError::InvalidFrame(format!("postcard decode: {e}")))
 }
@@ -340,17 +364,29 @@ struct PartialMessage {
 
 /// Reassembles out-of-order `FrameHeader` and `FramePayload` frames and reclaims
 /// stale half-packets (critical under N4 drop-after-header).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReassemblyBuffer<P: PeerId> {
     in_flight: HashMap<(P, u64), PartialMessage>,
     max_entries: usize,
+    max_decompressed_bytes: usize,
+}
+
+impl<P: PeerId> Default for ReassemblyBuffer<P> {
+    fn default() -> Self {
+        Self::with_limits(256, DEFAULT_MAX_DECOMPRESSED_BYTES)
+    }
 }
 
 impl<P: PeerId> ReassemblyBuffer<P> {
     pub fn new(max_entries: usize) -> Self {
+        Self::with_limits(max_entries, DEFAULT_MAX_DECOMPRESSED_BYTES)
+    }
+
+    pub fn with_limits(max_entries: usize, max_decompressed_bytes: usize) -> Self {
         Self {
             in_flight: HashMap::new(),
             max_entries: max_entries.max(16),
+            max_decompressed_bytes: max_decompressed_bytes.max(1024),
         }
     }
 
@@ -409,6 +445,13 @@ impl<P: PeerId> ReassemblyBuffer<P> {
                         hdr.version
                     )));
                 }
+                if hdr.payload_len as usize > self.max_decompressed_bytes {
+                    self.in_flight.remove(&key);
+                    return Err(SyncError::InvalidFrame(format!(
+                        "frame payload_len {} exceeds max limit {}",
+                        hdr.payload_len, self.max_decompressed_bytes
+                    )));
+                }
                 entry.header = Some(hdr);
             }
             WireFrame::Payload(payload) => {
@@ -450,7 +493,7 @@ impl<P: PeerId> ReassemblyBuffer<P> {
             return Err(SyncError::InvalidFrame("frame checksum mismatch".into()));
         }
 
-        let msg = decode_from_compressed(&combined)?;
+        let msg = decode_from_compressed_with_limit(&combined, self.max_decompressed_bytes)?;
         Ok(Some(msg))
     }
 }

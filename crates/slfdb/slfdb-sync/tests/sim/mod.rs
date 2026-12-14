@@ -1414,6 +1414,7 @@ pub fn fast_sim_config() -> SyncConfig {
         reconcile_split_threshold: 8,
         reconcile_batch_size: 16,
         reclaim_interval: Duration::from_secs(1),
+        ..SyncConfig::default()
     }
 }
 

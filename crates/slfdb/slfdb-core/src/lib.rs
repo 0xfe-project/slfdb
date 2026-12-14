@@ -245,7 +245,7 @@ mod tests {
         let base_ms = 1_700_000_500_000u64;
         let ts_src = Arc::new(OffsetTimeSource::new(Arc::new(FixedTime(base_ms)), 0));
         let clock = HlcClock::new(PeerU64::new(1), Arc::clone(&ts_src) as Arc<dyn TimeSource>);
-        let t1 = [invalid URL]();
+        let t1 = clock.now();
 
         // Simulate restart with system clock rolled back 1 hour
         ts_src.set_offset_ms(-3_600_000);
@@ -255,14 +255,14 @@ mod tests {
             DEFAULT_MAX_FUTURE_DRIFT,
             t1,
         );
-        let t2 = [invalid URL]();
+        let t2 = restarted.now();
         assert!(t2 > t1, "restarted clock must remain strictly monotonic above seeded watermark");
         assert_eq!(restarted.last_hlc(), t2);
     }
 
     #[test]
     fn mv_register_bounds_and_deterministic_pruning() {
-        let mut state = MvRegisterState::<PeerU64>::default();
+        let mut state = MvRegisterState::<PeerU64> { siblings: Vec::new(), context: VersionVector::new() };
         for i in 1..=10u64 {
             let s = MvRegisterState::single_write(
                 None,
@@ -281,7 +281,7 @@ mod tests {
         state.enforce_sibling_limit(3);
         assert_eq!(state.siblings.len(), 3);
         // Retained the 3 newest siblings (peers 8, 9, 10)
-        let kept: Vec<u64> = state.siblings.iter().map(|s| [invalid URL]_id.0).collect();
+        let kept: Vec<u64> = state.siblings.iter().map(|s| s.author_id.0).collect();
         assert_eq!(kept, vec![8, 9, 10]);
     }
 }

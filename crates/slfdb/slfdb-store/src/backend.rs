@@ -101,7 +101,7 @@ impl QuotaStorageBackend {
 
     /// Arm a remaining-space quota after database initialization (e.g. D2 10MB or D3 10KB).
     pub fn arm_remaining_quota(&self, remaining_bytes: u64) {
-        let mut g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.remaining_quota = Some(remaining_bytes);
         g.written_since_arm = 0;
         g.full = remaining_bytes == 0;
@@ -109,24 +109,24 @@ impl QuotaStorageBackend {
 
     /// Expand or remove the quota to simulate freeing disk space.
     pub fn expand_quota(&self, new_remaining_bytes: Option<u64>) {
-        let mut g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.remaining_quota = new_remaining_bytes;
         g.written_since_arm = 0;
         g.full = matches!(new_remaining_bytes, Some(0));
     }
 
     pub fn is_full(&self) -> bool {
-        let g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.full
     }
 
     pub fn written_since_arm(&self) -> u64 {
-        let g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.written_since_arm
     }
 
     pub fn file_len(&self) -> u64 {
-        let g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.data.len() as u64
     }
 
@@ -137,12 +137,12 @@ impl QuotaStorageBackend {
 
 impl RawStorageBackend for QuotaStorageBackend {
     fn len(&self) -> io::Result<u64> {
-        let g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(g.data.len() as u64)
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        let g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let start = offset as usize;
         let end = start.checked_add(out.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow")
@@ -158,7 +158,7 @@ impl RawStorageBackend for QuotaStorageBackend {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let mut g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let new_len = len as usize;
         if new_len > g.data.len() {
             let growth = (new_len - g.data.len()) as u64;
@@ -180,7 +180,7 @@ impl RawStorageBackend for QuotaStorageBackend {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let mut g = self.inner.lock().expect("QuotaStorageBackend mutex poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let start = offset as usize;
         let end = start.checked_add(data.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "write offset overflow")

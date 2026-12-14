@@ -10,8 +10,11 @@ pub use backend::{QuotaStorageBackend, RawStorageBackend};
 pub use codec::record_fingerprint;
 pub use error::StoreError;
 pub use store::{
-    ApplyReport, ChangeListener, DEFAULT_MAX_BATCH_SIZE, KvStore, OptimisticTxn, PessimisticTxn,
-    RangeFingerprint, ReadTxn, StoreChange, WriterStats,
+    ApplyReport, CURRENT_SCHEMA_VERSION, ChangeListener, DEFAULT_MAX_BATCH_SIZE,
+    DEFAULT_MAX_KEY_BYTES, DEFAULT_MAX_MEMO_ENTRIES, DEFAULT_MAX_TXN_BYTES, DEFAULT_MAX_TXN_OPS,
+    DEFAULT_MAX_VALUE_BYTES, DocCompactReport, KvStore, ListenerId, OptimisticTxn, PessimisticTxn,
+    RangeFingerprint, ReadTxn, SnapshotExportReport, StorageStats, StoreChange, StoreConfig,
+    StoreMetrics, TombstoneGcReport, WriterStats,
 };
 
 #[cfg(test)]
@@ -630,5 +633,435 @@ mod tests {
         // Dropping the last KvStore handle closes writer_tx and joins the writer thread cleanly
         drop(store);
         assert!(exited.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn schema_version_check_and_rejects_future_version() {
+        let backend = QuotaStorageBackend::new_unlimited();
+        let clock = Arc::new(HlcClock::new(TestPeer::new(1), Arc::new(SystemTimeSource)));
+        let store = KvStore::open_with_backend(backend.clone(), Arc::clone(&clock)).unwrap();
+        assert_eq!(store.schema_version().unwrap(), Some(CURRENT_SCHEMA_VERSION));
+
+        // Simulate database written by a newer schema version
+        crate::store::write_schema_version_for_test(&store, CURRENT_SCHEMA_VERSION + 1).unwrap();
+        drop(store);
+
+        let err = match KvStore::open_with_backend(backend, clock) {
+            Ok(_) => panic!("expected SchemaVersionMismatch"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            StoreError::SchemaVersionMismatch {
+                found,
+                supported
+            } if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
+        ));
+    }
+
+    #[tokio::test]
+    async fn last_hlc_persistence_prevents_lww_lost_write_after_clock_rollback() {
+        use slfdb_core::{HlcTimestamp, OffsetTimeSource, TimeSource, merge_lww, MergeDecision};
+
+        #[derive(Debug)]
+        struct Fixed(u64);
+        impl TimeSource for Fixed {
+            fn now_duration(&self) -> Duration {
+                Duration::from_millis(self.0)
+            }
+        }
+
+        let backend = QuotaStorageBackend::new_unlimited();
+        let base_ms = 1_700_000_200_000u64;
+        let ts = Arc::new(OffsetTimeSource::new(Arc::new(Fixed(base_ms)), 0));
+        let clock1 = Arc::new(HlcClock::new(
+            TestPeer::new(1),
+            Arc::clone(&ts) as Arc<dyn TimeSource>,
+        ));
+        let store1 = KvStore::open_with_backend(backend.clone(), clock1).unwrap();
+
+        let key = Key::parse("crdt:rollback_key").unwrap();
+        let mut txn = store1.begin_optimistic();
+        txn.put_crdt_lww(key.clone(), b"before_restart".to_vec()).unwrap();
+        txn.commit().await.unwrap();
+
+        let before_rec = store1.get(&key).unwrap().unwrap();
+        let persisted_hlc = store1.last_hlc().unwrap();
+        assert!(persisted_hlc >= before_rec.meta.hlc && persisted_hlc > HlcTimestamp::ZERO);
+        drop(store1);
+
+        // Roll system clock back 2 hours and reopen with a fresh HlcClock
+        ts.set_offset_ms(-2 * 3600 * 1000);
+        let clock2 = Arc::new(HlcClock::new(
+            TestPeer::new(1),
+            Arc::clone(&ts) as Arc<dyn TimeSource>,
+        ));
+        let store2 = KvStore::open_with_backend(backend, clock2).unwrap();
+
+        let mut txn2 = store2.begin_optimistic();
+        txn2.put_crdt_lww(key.clone(), b"after_rollback".to_vec()).unwrap();
+        txn2.commit().await.unwrap();
+
+        let after_rec = store2.get(&key).unwrap().unwrap();
+        assert!(
+            after_rec.meta.hlc > before_rec.meta.hlc,
+            "post-rollback write HLC must strictly exceed pre-restart HLC"
+        );
+        assert_eq!(
+            merge_lww(Some(&before_rec), after_rec.clone()),
+            MergeDecision::Accept(after_rec)
+        );
+    }
+
+    #[tokio::test]
+    async fn memo_lru_eviction_and_zero_clone_begin_read() {
+        let clock = Arc::new(HlcClock::new(TestPeer::new(1), Arc::new(SystemTimeSource)));
+        let cfg = StoreConfig {
+            max_memo_entries: 4,
+            ..StoreConfig::default()
+        };
+        let store = KvStore::open_in_memory_with_config(clock, cfg).unwrap();
+
+        for i in 0..10u32 {
+            store
+                .put_memo_sync(Key::parse(format!("memo:k{i:02}")).unwrap(), vec![i as u8])
+                .unwrap();
+        }
+        assert_eq!(store.memo_len(), 4);
+
+        let rtxn = store.begin_read().unwrap();
+        // Oldest 6 evicted, newest 4 retained
+        for i in 0..6u32 {
+            assert_eq!(rtxn.get(&Key::parse(format!("memo:k{i:02}")).unwrap()).unwrap(), None);
+        }
+        for i in 6..10u32 {
+            assert_eq!(
+                rtxn.get_live_value(&Key::parse(format!("memo:k{i:02}")).unwrap()).unwrap(),
+                Some(vec![i as u8])
+            );
+        }
+
+        // Verify begin_read holds shared Arc<RwLock<MemoCache>> (no snapshot clone)
+        store
+            .put_memo_sync(Key::parse("memo:k10").unwrap(), vec![10])
+            .unwrap();
+        assert_eq!(
+            rtxn.get_live_value(&Key::parse("memo:k10").unwrap()).unwrap(),
+            Some(vec![10])
+        );
+        assert_eq!(store.memo_len(), 4);
+    }
+
+    #[tokio::test]
+    async fn listener_unregister_and_panic_isolation_keeps_writer_alive() {
+        let clock = Arc::new(HlcClock::new(TestPeer::new(1), Arc::new(SystemTimeSource)));
+        let store = KvStore::open_in_memory(clock).unwrap();
+
+        let _bad_id = store.add_change_listener(Arc::new(|_| {
+            panic!("intentional listener panic");
+        }));
+        let healthy_count = Arc::new(AtomicUsize::new(0));
+        let hc = Arc::clone(&healthy_count);
+        let good_id = store.add_change_listener(Arc::new(move |ch| {
+            hc.fetch_add(ch.len(), Ordering::SeqCst);
+        }));
+
+        let mut txn = store.begin_optimistic();
+        txn.put_crdt_lww(Key::parse("crdt:p1").unwrap(), b"v1".to_vec()).unwrap();
+        txn.commit().await.unwrap();
+
+        assert!(store.is_writer_alive(), "writer thread must stay alive after listener panic");
+        assert_eq!(healthy_count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.metrics().listener_panics, 1);
+
+        // Unregister healthy listener
+        assert!(store.remove_change_listener(good_id));
+        assert!(!store.remove_change_listener(good_id));
+
+        let mut txn2 = store.begin_optimistic();
+        txn2.put_crdt_lww(Key::parse("crdt:p2").unwrap(), b"v2".to_vec()).unwrap();
+        txn2.commit().await.unwrap();
+
+        assert!(store.is_writer_alive());
+        assert_eq!(healthy_count.load(Ordering::SeqCst), 1, "unregistered listener must not fire");
+        assert_eq!(store.metrics().listener_panics, 2);
+        assert_eq!(
+            store.begin_read().unwrap().get_live_value(&Key::parse("crdt:p2").unwrap()).unwrap(),
+            Some(b"v2".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn store_key_value_and_txn_size_limits() {
+        let clock = Arc::new(HlcClock::new(TestPeer::new(1), Arc::new(SystemTimeSource)));
+        let cfg = StoreConfig {
+            max_key_bytes: 20,
+            max_value_bytes: 16,
+            max_txn_ops: 2,
+            max_txn_bytes: 32,
+            ..StoreConfig::default()
+        };
+        let store = KvStore::open_in_memory_with_config(clock, cfg).unwrap();
+
+        // Oversized key
+        let mut txn = store.begin_optimistic();
+        assert!(matches!(
+            txn.put_crdt_lww(Key::parse("crdt:this_key_is_way_too_long").unwrap(), b"ok".to_vec()),
+            Err(StoreError::LimitExceeded { kind: "key_bytes", .. })
+        ));
+
+        // Oversized value
+        let mut txn = store.begin_optimistic();
+        assert!(matches!(
+            txn.put_crdt_lww(Key::parse("crdt:k1").unwrap(), vec![0u8; 32]),
+            Err(StoreError::LimitExceeded { kind: "value_bytes", .. })
+        ));
+
+        // Oversized txn op count
+        let mut txn = store.begin_optimistic();
+        txn.put_crdt_lww(Key::parse("crdt:a").unwrap(), b"1".to_vec()).unwrap();
+        txn.put_crdt_lww(Key::parse("crdt:b").unwrap(), b"2".to_vec()).unwrap();
+        assert!(matches!(
+            txn.put_crdt_lww(Key::parse("crdt:c").unwrap(), b"3".to_vec()),
+            Err(StoreError::LimitExceeded { kind: "txn_ops", .. })
+        ));
+
+        // Oversized txn total bytes
+        let mut txn = store.begin_optimistic();
+        txn.put_crdt_lww(Key::parse("crdt:k1").unwrap(), vec![1u8; 16]).unwrap();
+        assert!(matches!(
+            txn.put_crdt_lww(Key::parse("crdt:k2").unwrap(), vec![2u8; 16]),
+            Err(StoreError::LimitExceeded { kind: "txn_bytes", .. })
+        ));
+
+        assert_eq!(store.metrics().limit_rejections, 4);
+    }
+
+    #[tokio::test]
+    async fn precomputed_fingerprint_matches_realtime_and_corrupt_record_is_skipped() {
+        let clock = Arc::new(HlcClock::new(TestPeer::new(1), Arc::new(SystemTimeSource)));
+        let store = KvStore::open_in_memory(clock).unwrap();
+
+        // Populate crdt (LWW + MV), sync, and locl records
+        let mut txn = store.begin_optimistic();
+        txn.put_crdt_lww(Key::parse("crdt:a").unwrap(), b"val_a".to_vec()).unwrap();
+        txn.put_crdt_mv(Key::parse("crdt:mv").unwrap(), ValueOrTombstone::Value(b"mv_1".to_vec())).unwrap();
+        txn.put_local(Key::parse("locl:ignored").unwrap(), b"local".to_vec()).unwrap();
+        txn.commit().await.unwrap();
+
+        let mut pess = store
+            .begin_pessimistic(1, KeyPrefixFilter::parse("sync:s_").unwrap(), 1)
+            .unwrap();
+        pess.set(Key::parse("sync:s_1").unwrap(), b"p1".to_vec()).unwrap();
+        pess.commit_local().await.unwrap();
+
+        // Precomputed range_fingerprint must match real-time record_fingerprint XOR
+        let precomputed = store.range_fingerprint(None, None).unwrap();
+        let records = store.all_synced_records().unwrap();
+        let mut realtime = RangeFingerprint::default();
+        for rec in &records {
+            realtime.xor_in(record_fingerprint(rec));
+        }
+        assert_eq!(precomputed, realtime);
+        assert_eq!(precomputed.count, 3);
+
+        // Inject a corrupt record directly into RECORDS_TABLE and ensure scan skips it cleanly
+        crate::store::inject_corrupt_record_for_test(&store, "crdt:corrupt_bad", &[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        let scanned = store.begin_read().unwrap().scan_synced_range(None, None).unwrap();
+        assert_eq!(scanned.len(), 3, "all valid synced records must still be returned");
+        assert!(store.metrics().corrupt_records_skipped >= 1);
+    }
+
+    #[tokio::test]
+    async fn tombstone_gc_docs_compaction_and_redb_compact_storage() {
+        use slfdb_core::{HlcTimestamp, OffsetTimeSource, TimeSource};
+
+        #[derive(Debug)]
+        struct Fixed(u64);
+        impl TimeSource for Fixed {
+            fn now_duration(&self) -> Duration {
+                Duration::from_millis(self.0)
+            }
+        }
+
+        let base_ms = 1_700_000_000_000u64;
+        let ts = Arc::new(OffsetTimeSource::new(Arc::new(Fixed(base_ms)), 0));
+        let clock = Arc::new(HlcClock::new(
+            TestPeer::new(1),
+            Arc::clone(&ts) as Arc<dyn TimeSource>,
+        ));
+        let store = KvStore::open_in_memory(clock).unwrap();
+
+        // Create old tombstones at t = base_ms
+        let mut txn = store.begin_optimistic();
+        txn.delete_crdt_lww(Key::parse("crdt:old_tomb").unwrap()).unwrap();
+        txn.put_crdt_lww(Key::parse("crdt:live").unwrap(), b"alive".to_vec()).unwrap();
+        txn.commit().await.unwrap();
+
+        let mut pess = store
+            .begin_pessimistic(1, KeyPrefixFilter::parse("sync:t_").unwrap(), 1)
+            .unwrap();
+        pess.delete(Key::parse("sync:t_old").unwrap()).unwrap();
+        pess.commit_local().await.unwrap();
+
+        let cutoff = HlcTimestamp::from_unix_ms(base_ms + 5_000);
+
+        // Advance time and create a newer tombstone after cutoff
+        ts.set_offset_ms(60_000);
+        let mut txn2 = store.begin_optimistic();
+        txn2.delete_crdt_lww(Key::parse("crdt:new_tomb").unwrap()).unwrap();
+        txn2.commit().await.unwrap();
+
+        let gc_rep = store.gc_tombstones_before(cutoff).await.unwrap();
+        assert_eq!(gc_rep.removed, 2, "expected both old crdt: and sync: tombstones purged");
+        assert_eq!(store.tombstone_gc_watermark().unwrap(), cutoff);
+        assert!(store.get(&Key::parse("crdt:old_tomb").unwrap()).unwrap().is_none());
+        assert!(store.get(&Key::parse("sync:t_old").unwrap()).unwrap().is_none());
+        assert!(store.get(&Key::parse("crdt:new_tomb").unwrap()).unwrap().is_some());
+        assert!(store.get(&Key::parse("crdt:live").unwrap()).unwrap().is_some());
+
+        // Compact docs: with a valid y-octo doc (using a small raw valid update)
+        // Also verify redb compact_storage succeeds cleanly.
+        let compacted = store.compact_storage().await;
+        assert!(compacted.is_ok(), "compact_storage failed: {compacted:?}");
+    }
+
+    #[tokio::test]
+    async fn tombstone_gc_anti_resurrection_snapshot_export_and_storage_stats() {
+        use slfdb_core::{HlcTimestamp, OffsetTimeSource, RecordMeta, RecordValue, StoredRecord, TimeSource, ValueOrTombstone};
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct Fixed(u64);
+        impl TimeSource for Fixed {
+            fn now_duration(&self) -> Duration {
+                Duration::from_millis(self.0)
+            }
+        }
+
+        let base_ms = 1_700_000_000_000u64;
+        let ts = Arc::new(OffsetTimeSource::new(Arc::new(Fixed(base_ms)), 0));
+        let clock = Arc::new(HlcClock::new(
+            TestPeer::new(1),
+            Arc::clone(&ts) as Arc<dyn TimeSource>,
+        ));
+
+        let tmp_dir = std::env::temp_dir();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src_path = tmp_dir.join(format!("slfdb_snap_src_{nonce}.redb"));
+        let dst_path = tmp_dir.join(format!("slfdb_snap_dst_{nonce}.redb"));
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+
+        let store = KvStore::open_file(&src_path, Arc::clone(&clock)).unwrap();
+
+        // Write 1 live record and 1 tombstone at base_ms
+        let mut txn = store.begin_optimistic();
+        txn.put_crdt_lww(Key::parse("crdt:live_1").unwrap(), b"hello".to_vec()).unwrap();
+        txn.delete_crdt_lww(Key::parse("crdt:dead_1").unwrap()).unwrap();
+        txn.commit().await.unwrap();
+
+        // Verify storage_stats reports db_bytes > 0 and accurate tombstone_ratio
+        let stats = store.storage_stats().unwrap();
+        assert_eq!(stats.total_records, 2);
+        assert_eq!(stats.live_records, 1);
+        assert_eq!(stats.tombstone_records, 1);
+        assert!((stats.tombstone_ratio() - 0.5).abs() < 1e-9);
+        assert!(stats.db_bytes > 0);
+
+        // GC tombstones up to base_ms + 5s
+        let cutoff = HlcTimestamp::from_unix_ms(base_ms + 5_000);
+        let gc_rep = store.gc_tombstones_before(cutoff).await.unwrap();
+        assert_eq!(gc_rep.removed, 1);
+        assert!(store.get(&Key::parse("crdt:dead_1").unwrap()).unwrap().is_none());
+
+        // Advance local time past cutoff
+        ts.set_offset_ms(30_000);
+
+        // 1) Stale remote record below GC watermark must be rejected (anti-resurrection)
+        let stale_rec = StoredRecord {
+            key: Key::parse("crdt:dead_1").unwrap(),
+            value: RecordValue::Scalar(ValueOrTombstone::Value(b"zombie".to_vec())),
+            meta: RecordMeta {
+                hlc: HlcTimestamp::from_unix_ms(base_ms + 1_000),
+                author_id: TestPeer::new(2),
+                updated_at_local_ms: 0,
+                fencing_token: None,
+            },
+        };
+        let rep_stale = store.apply_remote_records(vec![stale_rec]).await.unwrap();
+        assert_eq!(rep_stale.rejected_stale_gc, 1);
+        assert!(rep_stale.changes.is_empty());
+        assert!(store.get(&Key::parse("crdt:dead_1").unwrap()).unwrap().is_none());
+        assert_eq!(store.metrics().rejected_stale_gc, 1);
+
+        // 2) Future-drift remote record must be rejected and counted in StoreMetrics.rejected_future_clock
+        let future_rec = StoredRecord {
+            key: Key::parse("crdt:future_bad").unwrap(),
+            value: RecordValue::Scalar(ValueOrTombstone::Value(b"future".to_vec())),
+            meta: RecordMeta {
+                hlc: HlcTimestamp::from_unix_ms(base_ms + 30_000 + 3_600_000),
+                author_id: TestPeer::new(2),
+                updated_at_local_ms: 0,
+                fencing_token: None,
+            },
+        };
+        let rep_future = store.apply_remote_records(vec![future_rec]).await.unwrap();
+        assert_eq!(rep_future.rejected_future_clock, 1);
+        assert_eq!(store.metrics().rejected_future_clock, 1);
+
+        // 3) Newer remote record above GC watermark is accepted
+        let fresh_rec = StoredRecord {
+            key: Key::parse("crdt:dead_1").unwrap(),
+            value: RecordValue::Scalar(ValueOrTombstone::Value(b"reborn_valid".to_vec())),
+            meta: RecordMeta {
+                hlc: HlcTimestamp::from_unix_ms(base_ms + 25_000),
+                author_id: TestPeer::new(2),
+                updated_at_local_ms: 0,
+                fencing_token: None,
+            },
+        };
+        let rep_fresh = store.apply_remote_records(vec![fresh_rec]).await.unwrap();
+        assert_eq!(rep_fresh.changes.len(), 1);
+        assert_eq!(
+            store.get(&Key::parse("crdt:dead_1").unwrap()).unwrap().unwrap().value,
+            RecordValue::Scalar(ValueOrTombstone::Value(b"reborn_valid".to_vec()))
+        );
+
+        // 4) Inject a corrupt record on disk, reopen, and verify export_snapshot skips it cleanly
+        drop(store);
+        {
+            let db = redb::Database::create(&src_path).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            {
+                let tbl_def: redb::TableDefinition<&str, &[u8]> =
+                    redb::TableDefinition::new("slfdb_records");
+                let mut t = wtxn.open_table(tbl_def).unwrap();
+                t.insert("crdt:corrupt_snap", b"broken-postcard-bytes".as_slice()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let store2 = KvStore::open_file(&src_path, Arc::clone(&clock)).unwrap();
+        let export_rep = store2.export_snapshot(&dst_path).unwrap();
+        assert_eq!(export_rep.exported_records, 2);
+        assert_eq!(export_rep.corrupt_records_skipped, 1);
+        assert!(export_rep.bytes_written > 0);
+
+        // Reopen exported snapshot and verify clean data & zero corrupt records
+        let exported_store = KvStore::open_file(&dst_path, Arc::clone(&clock)).unwrap();
+        let exp_stats = exported_store.storage_stats().unwrap();
+        assert_eq!(exp_stats.total_records, 2);
+        assert_eq!(exp_stats.live_records, 2);
+        assert_eq!(exp_stats.corrupt_records, 0);
+        assert_eq!(exported_store.tombstone_gc_watermark().unwrap(), cutoff);
+        drop(exported_store);
+        drop(store2);
+
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
     }
 }

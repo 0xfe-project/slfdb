@@ -20,7 +20,7 @@ struct TestPeer(u64, [u8; 8]);
 
 impl TestPeer {
     fn new(id: u64) -> Self {
-        Self(id, [invalid URL]_be_bytes())
+        Self(id, id.to_be_bytes())
     }
 }
 
@@ -153,7 +153,7 @@ fn zstd_decompression_bomb_rejected_by_decoder_and_reassembly() {
         msg_id: 1,
         chunk_index: 0,
         total_chunks: 1,
-        [invalid URL] compressed,
+        data: compressed,
     });
     let err2 = buf.push_frame(peer, payload, 1001).unwrap_err();
     assert!(matches!(err2, SyncError::InvalidFrame(_)));
@@ -231,7 +231,7 @@ async fn docs_compaction_preserves_content_and_precomputed_fingerprint() {
     manual_fp.xor_in(record_fingerprint(&rec));
     assert_eq!(fp_after, manual_fp);
 
-    let restored = y_octo::Doc::try_from_binary_v1([invalid URL]_doc().unwrap()).unwrap();
+    let restored = y_octo::Doc::try_from_binary_v1(rec.value.as_doc().unwrap()).unwrap();
     assert_eq!(restored.get_or_create_text("body").unwrap().to_string(), expected_text);
 }
 
@@ -406,7 +406,7 @@ async fn graceful_shutdown_releases_locks_flushes_store_and_reports_metrics() {
     let report = eng1.shutdown_graceful(Duration::from_secs(2)).await;
     assert!(report.drained_in_flight);
     assert_eq!(report.locks_released, 1);
-    assert!([invalid URL]_flushed);
+    assert!(report.store_flushed);
     assert_eq!(eng1.active_lock_count(), 0);
     assert_eq!(eng1.metrics().store.listener_count, 0);
 

@@ -2,6 +2,8 @@
 //! key/prefix filtering, short-window per-key event coalescing, and explicit `Lagged` recovery.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use slfdb_core::{Key, KeyPrefixFilter, PeerId, StoredRecord};
@@ -46,16 +48,34 @@ pub enum WatchEvent<P: PeerId> {
     Closed,
 }
 
+/// 7x24 runtime metrics snapshot for `WatchBus`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchMetrics {
+    pub published_total: u64,
+    pub receiver_count: usize,
+    pub lagged_events: u64,
+    pub lagged_skipped_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct WatchMetricsInner {
+    published_total: AtomicU64,
+    lagged_events: AtomicU64,
+    lagged_skipped_total: AtomicU64,
+}
+
 /// Local broadcast watch bus.
 #[derive(Debug)]
 pub struct WatchBus<P: PeerId> {
     tx: broadcast::Sender<WatchChange<P>>,
+    metrics: Arc<WatchMetricsInner>,
 }
 
 impl<P: PeerId> Clone for WatchBus<P> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -64,17 +84,22 @@ impl<P: PeerId> WatchBus<P> {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         let (tx, _) = broadcast::channel(cap);
-        Self { tx }
+        Self {
+            tx,
+            metrics: Arc::new(WatchMetricsInner::default()),
+        }
     }
 
     /// Publish one effective change. Non-blocking; slow subscribers will observe `Lagged`.
     pub fn publish(&self, change: WatchChange<P>) {
+        self.metrics.published_total.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(change);
     }
 
     /// Publish a slice of effective changes in order.
     pub fn publish_batch(&self, changes: impl IntoIterator<Item = WatchChange<P>>) {
         for change in changes {
+            self.metrics.published_total.fetch_add(1, Ordering::Relaxed);
             let _ = self.tx.send(change);
         }
     }
@@ -82,6 +107,16 @@ impl<P: PeerId> WatchBus<P> {
     /// Number of active subscribers.
     pub fn receiver_count(&self) -> usize {
         self.tx.receiver_count()
+    }
+
+    /// Snapshot of watch bus metrics (including `Lagged` observations across subscribers).
+    pub fn metrics(&self) -> WatchMetrics {
+        WatchMetrics {
+            published_total: self.metrics.published_total.load(Ordering::Relaxed),
+            receiver_count: self.tx.receiver_count(),
+            lagged_events: self.metrics.lagged_events.load(Ordering::Relaxed),
+            lagged_skipped_total: self.metrics.lagged_skipped_total.load(Ordering::Relaxed),
+        }
     }
 
     /// Subscribe with an explicit filter and coalescing window.
@@ -92,6 +127,7 @@ impl<P: PeerId> WatchBus<P> {
             filter,
             coalesce_window,
             pending_lagged: None,
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -102,6 +138,7 @@ pub struct WatchStream<P: PeerId> {
     filter: WatchFilter,
     coalesce_window: Duration,
     pending_lagged: Option<u64>,
+    metrics: Arc<WatchMetricsInner>,
 }
 
 impl<P: PeerId> WatchStream<P> {
@@ -128,6 +165,8 @@ impl<P: PeerId> WatchStream<P> {
                     }
                 }
                 Err(RecvError::Lagged(skipped)) => {
+                    self.metrics.lagged_events.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.lagged_skipped_total.fetch_add(skipped, Ordering::Relaxed);
                     return WatchEvent::Lagged { skipped };
                 }
                 Err(RecvError::Closed) => {
@@ -158,6 +197,8 @@ impl<P: PeerId> WatchStream<P> {
                     }
                 }
                 Ok(Err(RecvError::Lagged(skipped))) => {
+                    self.metrics.lagged_events.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.lagged_skipped_total.fetch_add(skipped, Ordering::Relaxed);
                     self.pending_lagged = Some(self.pending_lagged.unwrap_or(0).saturating_add(skipped));
                     break;
                 }
@@ -187,6 +228,8 @@ impl<P: PeerId> WatchStream<P> {
                     }
                 }
                 Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    self.metrics.lagged_events.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.lagged_skipped_total.fetch_add(skipped, Ordering::Relaxed);
                     if merged.is_empty() {
                         return Some(WatchEvent::Lagged { skipped });
                     } else {
