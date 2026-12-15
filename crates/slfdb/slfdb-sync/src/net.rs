@@ -37,10 +37,31 @@ pub trait PeerPresence<P: PeerId>: Send + Sync + 'static {
     fn is_peer_online(&self, peer: &P) -> bool;
 }
 
-/// Optional topic/broadcast channel abstraction.
+/// Optional topic/broadcast channel abstraction (e.g. gossip mesh).
+///
+/// Used for small crdt:/docs: delta pushes, oversized-update lightweight hints
+/// (state_hash + keys), and periodic heartbeats. Pessimistic sync: lock voting,
+/// changeset commits, and persistence Acks remain strictly on point-to-point Transport.
 pub trait TopicBroadcast<P: PeerId>: Send + Sync + 'static {
     fn broadcast_frame(
         &self,
         frame: WireFrame,
     ) -> impl Future<Output = Result<(), SyncError>> + Send;
+
+    fn recv_broadcast(&self) -> impl Future<Output = Option<(P, WireFrame)>> + Send;
+}
+
+/// Default no-op broadcast implementation used when SyncEngine::new is constructed
+/// without a TopicBroadcast channel.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopBroadcast;
+
+impl<P: PeerId> TopicBroadcast<P> for NoopBroadcast {
+    async fn broadcast_frame(&self, _frame: WireFrame) -> Result<(), SyncError> {
+        Ok(())
+    }
+
+    async fn recv_broadcast(&self) -> Option<(P, WireFrame)> {
+        None
+    }
 }

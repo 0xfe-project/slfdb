@@ -1064,4 +1064,97 @@ mod tests {
         let _ = std::fs::remove_file(&src_path);
         let _ = std::fs::remove_file(&dst_path);
     }
+
+    #[tokio::test]
+    async fn sync_remote_split_brain_healing_is_deterministic_while_local_pessimistic_forbids_fork() {
+        use slfdb_core::{Changeset, ChangesetOp, HlcTimestamp, RecordMeta, RecordValue, StoredRecord, ValueOrTombstone};
+
+        let clock_a = Arc::new(HlcClock::new(TestPeer::new(1), Arc::new(SystemTimeSource)));
+        let clock_b = Arc::new(HlcClock::new(TestPeer::new(2), Arc::new(SystemTimeSource)));
+        let store_a = KvStore::open_in_memory(clock_a).unwrap();
+        let store_b = KvStore::open_in_memory(clock_b).unwrap();
+
+        let key = Key::parse("sync:acct_1").unwrap();
+        let t1 = HlcTimestamp::from_unix_ms(1_700_000_001_000);
+        let t2 = HlcTimestamp::from_unix_ms(1_700_000_002_000);
+
+        // 1) Same fencing_token=5, different HLC -> higher HLC wins regardless of order
+        let rec_low_hlc = StoredRecord {
+            key: key.clone(),
+            value: RecordValue::Scalar(ValueOrTombstone::Value(b"low_hlc".to_vec())),
+            meta: RecordMeta {
+                hlc: t1,
+                author_id: TestPeer::new(9),
+                updated_at_local_ms: 0,
+                fencing_token: Some(5),
+            },
+        };
+        let rec_high_hlc = StoredRecord {
+            key: key.clone(),
+            value: RecordValue::Scalar(ValueOrTombstone::Value(b"high_hlc".to_vec())),
+            meta: RecordMeta {
+                hlc: t2,
+                author_id: TestPeer::new(1),
+                updated_at_local_ms: 0,
+                fencing_token: Some(5),
+            },
+        };
+
+        store_a.apply_remote_records(vec![rec_low_hlc.clone()]).await.unwrap();
+        store_a.apply_remote_records(vec![rec_high_hlc.clone()]).await.unwrap();
+
+        store_b.apply_remote_records(vec![rec_high_hlc.clone()]).await.unwrap();
+        store_b.apply_remote_records(vec![rec_low_hlc.clone()]).await.unwrap();
+
+        assert_eq!(store_a.begin_read().unwrap().get_live_value(&key).unwrap(), Some(b"high_hlc".to_vec()));
+        assert_eq!(store_b.begin_read().unwrap().get_live_value(&key).unwrap(), Some(b"high_hlc".to_vec()));
+
+        // 2) Same fencing_token=5, same HLC=t2 -> higher canonical author_id wins regardless of order
+        let rec_author_hi = StoredRecord {
+            key: key.clone(),
+            value: RecordValue::Scalar(ValueOrTombstone::Value(b"author_hi".to_vec())),
+            meta: RecordMeta {
+                hlc: t2,
+                author_id: TestPeer::new(10),
+                updated_at_local_ms: 0,
+                fencing_token: Some(5),
+            },
+        };
+        store_a.apply_remote_records(vec![rec_author_hi.clone()]).await.unwrap();
+        store_b.apply_remote_records(vec![rec_author_hi.clone()]).await.unwrap();
+        store_b.apply_remote_records(vec![rec_high_hlc.clone()]).await.unwrap();
+        assert_eq!(store_a.begin_read().unwrap().get_live_value(&key).unwrap(), Some(b"author_hi".to_vec()));
+        assert_eq!(store_b.begin_read().unwrap().get_live_value(&key).unwrap(), Some(b"author_hi".to_vec()));
+
+        // 3) Higher fencing_token=6 wins even with lower HLC and lower author_id
+        let rec_high_tok = StoredRecord {
+            key: key.clone(),
+            value: RecordValue::Scalar(ValueOrTombstone::Value(b"high_token".to_vec())),
+            meta: RecordMeta {
+                hlc: t1,
+                author_id: TestPeer::new(1),
+                updated_at_local_ms: 0,
+                fencing_token: Some(6),
+            },
+        };
+        store_a.apply_remote_records(vec![rec_high_tok.clone()]).await.unwrap();
+        store_b.apply_remote_records(vec![rec_high_tok]).await.unwrap();
+        assert_eq!(store_a.begin_read().unwrap().get_live_value(&key).unwrap(), Some(b"high_token".to_vec()));
+        assert_eq!(store_b.begin_read().unwrap().get_live_value(&key).unwrap(), Some(b"high_token".to_vec()));
+
+        // 4) Local pessimistic commit path (apply_pessimistic_changeset) still rejects same-token fork
+        let cs_fork = Changeset {
+            lock_id: 99,
+            prefix: KeyPrefixFilter::parse("sync:acct_").unwrap(),
+            proposer: TestPeer::new(2),
+            fencing_token: 6,
+            hlc: t2,
+            ops: vec![ChangesetOp::Set {
+                key: key.clone(),
+                value: b"local_fork".to_vec(),
+            }],
+        };
+        let err = store_a.apply_pessimistic_changeset(&cs_fork).await.unwrap_err();
+        assert!(matches!(err, StoreError::PessimisticDivergence { token: 6, .. }), "got {err:?}");
+    }
 }

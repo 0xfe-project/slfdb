@@ -10,7 +10,7 @@ use slfdb_core::{
     Changeset, ChangesetOp, DEFAULT_MAX_MV_SIBLINGS, DEFAULT_MAX_VV_ENTRIES, HlcClock,
     HlcTimestamp, Key, KeyPrefix, KeyPrefixFilter, MergeDecision, MvRegisterState, PeerId,
     RecordMeta, RecordValue, StoredRecord, ValueOrTombstone, compact_doc_snapshot,
-    merge_doc_updates, merge_lww, merge_mv_register,
+    compare_lww_order, merge_doc_updates, merge_lww, merge_mv_register,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tracing::{error, warn};
@@ -2872,6 +2872,11 @@ fn stage_apply_remote<P: PeerId>(
                 }
             }
             KeyPrefix::Sync => {
+                // Remote reconciliation / symmetric split-brain healing path:
+                // Higher fencing_token wins; on equal fencing_token, deterministically
+                // tie-break by (HLC, canonical author_id) with no split-brain alert.
+                // Local pessimistic commits (stage_apply_pessimistic) retain strict
+                // same-token fork rejection.
                 let inc_token = incoming.meta.fencing_token.unwrap_or(0);
                 if let Some(cur) = existing {
                     let cur_token = cur.meta.fencing_token.unwrap_or(0);
@@ -2880,14 +2885,17 @@ fn stage_apply_remote<P: PeerId>(
                         continue;
                     }
                     if inc_token == cur_token {
-                        if cur.value == incoming.value {
-                            kept_local += 1;
-                            continue;
-                        } else {
-                            return Err(StoreError::PessimisticDivergence {
-                                key: incoming.key.to_string(),
-                                token: inc_token,
-                            });
+                        match compare_lww_order(
+                            incoming.meta.hlc,
+                            &incoming.meta.author_id,
+                            cur.meta.hlc,
+                            &cur.meta.author_id,
+                        ) {
+                            std::cmp::Ordering::Greater => {}
+                            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {
+                                kept_local += 1;
+                                continue;
+                            }
                         }
                     }
                 }

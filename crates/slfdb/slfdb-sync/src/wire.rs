@@ -265,6 +265,20 @@ pub enum SyncMessage {
         status: PeerStatus,
         max_fencing_token: u64,
     },
+    /// Broadcast push of small crdt:/docs: delta records (<= inline threshold)
+    /// with piggybacked cluster state hash and max fencing token.
+    GossipPush {
+        records: Vec<WireRecord>,
+        state_hash: [u8; 32],
+        max_fencing_token: u64,
+    },
+    /// Lightweight broadcast hint / heartbeat carrying state_hash, max_fencing_token,
+    /// and optional keys for oversized updates that peers should pull via P2P Transport.
+    GossipHint {
+        state_hash: [u8; 32],
+        max_fencing_token: u64,
+        keys: Vec<String>,
+    },
 }
 
 impl SyncMessage {
@@ -282,6 +296,8 @@ impl SyncMessage {
             SyncMessage::ChangesetCommitReq { .. } => 10,
             SyncMessage::ChangesetCommitAck { .. } => 11,
             SyncMessage::StatusAnnounce { .. } => 12,
+            SyncMessage::GossipPush { .. } => 13,
+            SyncMessage::GossipHint { .. } => 14,
         }
     }
 }
