@@ -1,0 +1,16 @@
+[package]
+name = "slfdb"
+version.workspace = true
+edition.workspace = true
+description = "Local-first, peer-to-peer replicated key-value and CRDT/document database"
+
+[features]
+default = ["iroh"]
+iroh = ["dep:slfdb-net-iroh"]
+
+[dependencies]
+slfdb-core = { path = "../slfdb-core" }
+slfdb-store = { path = "../slfdb-store" }
+slfdb-watch = { path = "../slfdb-watch" }
+slfdb-sync = { path = "../slfdb-sync" }
+slfdb-net-iroh = { path = "../slfdb-net-iroh", optional = true }

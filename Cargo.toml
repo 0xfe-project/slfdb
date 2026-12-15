@@ -1,10 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/eta-network",
-    "crates/slfdb/*",
-    # 后续按子系统横向扩展，例如：
-    # "crates/s3/*",
+    "crates/*",
 ]
 
 [workspace.package]

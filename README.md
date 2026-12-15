@@ -1,19 +1,19 @@
-# eta-network & slfdb
+# slfdb
 
-`eta-network` is a Rust workspace hosting `slfdb`, a local-first, peer-to-peer replicated key-value and CRDT/document database with deterministic simulation testing.
+`slfdb` (sync local-first db) is a local-first, peer-to-peer replicated key-value and CRDT/document database in pure Rust, with deterministic simulation testing.
 
 ## Architecture Layers
 
-The workspace is organized into strict, decoupled crates so the four core database crates carry **zero `iroh` dependencies**:
+The workspace is organized into decoupled crates under `crates/` so the four core database crates carry **zero `iroh` dependencies**:
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/slfdb/slfdb-core` | Core types, key prefixes, generic `PeerId` trait, HLC clock, CRDT merge primitives (LWW / MVRegister), `y-octo` document codec, and wire protocol frames. |
-| `crates/slfdb/slfdb-store` | Local storage engine encapsulating `redb` behind a single-writer actor, lock-free snapshot reads, prefix-isolated transaction APIs, and remote reconciliation/pessimistic commit staging. |
-| `crates/slfdb/slfdb-watch` | In-process change notification bus (`WatchBus`) forwarding local and remote store mutations. |
-| `crates/slfdb/slfdb-sync` | P2P synchronization engine (`SyncEngine`), generic `Transport<P>`, `PeerPresence<P>`, and `TopicBroadcast<P>` traits, 3-tier auto-sync driver, range-fingerprint reconciler, and pessimistic lock coordinator. |
-| `crates/slfdb/slfdb-net-iroh` | Concrete `iroh`-backed network adapter implementing `slfdb-sync` traits, isolated from the four core crates. |
-| `crates/eta-network` | Top-level application binary crate. |
+| `crates/slfdb` | Unified facade crate re-exporting `core`, `store`, `watch`, `sync`, and optional `net_iroh` (default feature `iroh`). |
+| `crates/slfdb-core` | Core types, key prefixes, generic `PeerId` trait, HLC clock, CRDT merge primitives (LWW / MVRegister), `y-octo` document codec, and wire protocol frames. |
+| `crates/slfdb-store` | Local storage engine encapsulating `redb` behind a single-writer actor, lock-free snapshot reads, prefix-isolated transaction APIs, and remote reconciliation/pessimistic commit staging. |
+| `crates/slfdb-watch` | In-process change notification bus (`WatchBus`) forwarding local and remote store mutations. |
+| `crates/slfdb-sync` | P2P synchronization engine (`SyncEngine`), generic `Transport<P>`, `PeerPresence<P>`, and `TopicBroadcast<P>` traits, 3-tier auto-sync driver, range-fingerprint reconciler, and pessimistic lock coordinator. |
+| `crates/slfdb-net-iroh` | Concrete `iroh`-backed network adapter implementing `slfdb-sync` traits, isolated from the four core crates. |
 
 ## Key Prefix Semantics
 
@@ -49,8 +49,9 @@ Because the comparison is total, commutative, and associative, all nodes converg
 ## Verification & Deterministic Simulation
 
 ```bash
-# Compile all targets
+# Compile all targets (including slfdb without the default iroh feature)
 cargo check --workspace --all-targets
+cargo check -p slfdb --no-default-features
 
 # Run the full workspace test suite
 cargo test --workspace
