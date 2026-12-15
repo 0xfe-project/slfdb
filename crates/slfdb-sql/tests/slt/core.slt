@@ -1,0 +1,140 @@
+# Core slfdb-sql sqllogictest regression suite
+
+# 1. Create tables of all 5 types
+statement ok
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, score BIGINT) WITH (type = 'CRDT')
+
+statement ok
+CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT, amount BIGINT) WITH (type = 'SYNC')
+
+statement ok
+CREATE TABLE notes (id TEXT PRIMARY KEY, doc JSON) WITH (type = 'DOCS')
+
+statement ok
+CREATE TABLE cache (id BIGINT PRIMARY KEY, v TEXT) WITH (type = 'LOCL')
+
+statement ok
+CREATE TABLE scratch (id BIGINT PRIMARY KEY, v TEXT) WITH (type = 'MEMO')
+
+# 2. Insert data
+statement ok
+INSERT INTO users VALUES (1, 'Alice', 100), (2, 'Bob', NULL), (3, '', 50)
+
+statement ok
+INSERT INTO orders VALUES (10, 1, 250), (11, 1, 150), (12, 3, 75)
+
+statement ok
+INSERT INTO notes VALUES ('n1', '{"title":"Hello","v":1}')
+
+statement ok
+INSERT INTO cache VALUES (1, 'cached')
+
+statement ok
+INSERT INTO scratch VALUES (1, 'ephemeral')
+
+# 3. 3VL and NULL semantics
+query I
+SELECT id FROM users WHERE score IS NULL
+----
+2
+
+query I
+SELECT id FROM users WHERE score = NULL
+----
+
+query I
+SELECT id FROM users WHERE score NOT IN (100, NULL)
+----
+
+query I
+SELECT id FROM users WHERE name = ''
+----
+3
+
+# 4. Aggregates and GROUP BY
+query III
+SELECT COUNT(*), COUNT(score), SUM(score) FROM users
+----
+3 2 150
+
+query TI
+SELECT u.name, SUM(o.amount) FROM users u INNER JOIN orders o ON u.id = o.user_id GROUP BY u.name ORDER BY u.name
+----
+(empty) 75
+Alice 400
+
+# 5. Subqueries and EXISTS
+query T
+SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id) ORDER BY id
+----
+Alice
+(empty)
+
+# 6. DOCS JSON read and update
+query TT
+SELECT id, doc FROM notes WHERE id = 'n1'
+----
+n1 {"title":"Hello","v":1}
+
+statement ok
+UPDATE notes SET doc = '{"title":"World","v":2}' WHERE id = 'n1'
+
+query TT
+SELECT id, doc FROM notes WHERE id = 'n1'
+----
+n1 {"title":"World","v":2}
+
+# 7. Transactions: RYOW, ROLLBACK, and cross-table-type strict error
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO users VALUES (4, 'Dave', 80)
+
+query T
+SELECT name FROM users WHERE id = 4
+----
+Dave
+
+statement ok
+ROLLBACK
+
+query I
+SELECT COUNT(*) FROM users WHERE id = 4
+----
+0
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO users VALUES (5, 'Eve', 90)
+
+statement error
+INSERT INTO orders VALUES (99, 5, 10)
+
+statement error
+COMMIT
+
+statement ok
+ROLLBACK
+
+query I
+SELECT COUNT(*) FROM users WHERE id = 5
+----
+0
+
+# 8. BEGIN READ ONLY cross-type JOIN
+statement ok
+BEGIN READ ONLY
+
+query TT
+SELECT u.name, c.v FROM users u JOIN cache c ON u.id = c.id
+----
+Alice cached
+
+statement error
+INSERT INTO cache VALUES (2, 'forbidden')
+
+statement ok
+COMMIT
