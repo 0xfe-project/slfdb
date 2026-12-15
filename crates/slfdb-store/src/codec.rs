@@ -25,6 +25,7 @@ enum PersistedValue {
     Scalar(ValueOrTombstone),
     MvRegister(PersistedMvRegister),
     Doc(Vec<u8>),
+    DocTombstone,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +41,7 @@ pub(crate) fn encode_record<P: PeerId>(record: &StoredRecord<P>) -> Result<Vec<u
     let value = match &record.value {
         RecordValue::Scalar(v) => PersistedValue::Scalar(v.clone()),
         RecordValue::Doc(bytes) => PersistedValue::Doc(bytes.clone()),
+        RecordValue::DocTombstone => PersistedValue::DocTombstone,
         RecordValue::MvRegister(mv) => PersistedValue::MvRegister(PersistedMvRegister {
             siblings: mv
                 .siblings
@@ -73,6 +75,7 @@ pub(crate) fn decode_record<P: PeerId>(key_str: &str, bytes: &[u8]) -> Result<St
     let value = match persisted.value {
         PersistedValue::Scalar(v) => RecordValue::Scalar(v),
         PersistedValue::Doc(b) => RecordValue::Doc(b),
+        PersistedValue::DocTombstone => RecordValue::DocTombstone,
         PersistedValue::MvRegister(mv) => {
             let mut siblings = Vec::with_capacity(mv.siblings.len());
             for s in mv.siblings {
@@ -152,6 +155,11 @@ pub fn record_fingerprint<P: PeerId>(record: &StoredRecord<P>) -> [u8; 32] {
         RecordValue::Doc(bytes) => {
             hasher.update(&[4]);
             hasher.update(&doc_canonical_fingerprint(bytes));
+        }
+        RecordValue::DocTombstone => {
+            hasher.update(&[5]);
+            hasher.update(&record.meta.hlc.ntp64.to_be_bytes());
+            hasher.update(record.meta.author_id.as_canonical_bytes());
         }
     }
     *hasher.finalize().as_bytes()

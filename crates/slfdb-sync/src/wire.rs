@@ -31,6 +31,7 @@ pub enum WireRecordValue {
     Scalar(ValueOrTombstone),
     MvRegister(WireMvRegister),
     Doc(Vec<u8>),
+    DocTombstone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,7 @@ impl WireRecord {
         let value = match &rec.value {
             RecordValue::Scalar(v) => WireRecordValue::Scalar(v.clone()),
             RecordValue::Doc(b) => WireRecordValue::Doc(b.clone()),
+            RecordValue::DocTombstone => WireRecordValue::DocTombstone,
             RecordValue::MvRegister(mv) => WireRecordValue::MvRegister(WireMvRegister {
                 siblings: mv
                     .siblings
@@ -76,6 +78,7 @@ impl WireRecord {
         let value = match &self.value {
             WireRecordValue::Scalar(v) => RecordValue::Scalar(v.clone()),
             WireRecordValue::Doc(b) => RecordValue::Doc(b.clone()),
+            WireRecordValue::DocTombstone => RecordValue::DocTombstone,
             WireRecordValue::MvRegister(mv) => {
                 let mut siblings = Vec::with_capacity(mv.siblings.len());
                 for s in &mv.siblings {
@@ -230,6 +233,7 @@ pub enum SyncMessage {
         req_id: u64,
         key: String,
         delta: Vec<u8>,
+        is_tombstone: bool,
         hlc: HlcTimestamp,
         author_bytes: Vec<u8>,
     },

@@ -138,6 +138,7 @@ impl StoreConfig {
             RecordValue::Scalar(ValueOrTombstone::Value(v)) => v.len(),
             RecordValue::Scalar(ValueOrTombstone::Tombstone) => 0,
             RecordValue::Doc(b) => b.len(),
+            RecordValue::DocTombstone => 0,
             RecordValue::MvRegister(mv) => {
                 if let Err(_) = mv.validate_bounds(self.max_mv_siblings, self.max_vv_entries) {
                     metrics.limit_rejections.fetch_add(1, Ordering::Relaxed);
@@ -311,6 +312,7 @@ enum OptimisticOp {
     DeleteCrdtLww { key: Key },
     PutCrdtMv { key: Key, value: ValueOrTombstone },
     ApplyDocUpdate { key: Key, update: Vec<u8> },
+    DeleteDoc { key: Key },
     PutLocal { key: Key, value: Vec<u8> },
     DeleteLocal { key: Key },
     PutMemo { key: Key, value: Vec<u8> },
@@ -324,6 +326,7 @@ impl OptimisticOp {
             | OptimisticOp::DeleteCrdtLww { key }
             | OptimisticOp::PutCrdtMv { key, .. }
             | OptimisticOp::ApplyDocUpdate { key, .. }
+            | OptimisticOp::DeleteDoc { key }
             | OptimisticOp::PutLocal { key, .. }
             | OptimisticOp::DeleteLocal { key }
             | OptimisticOp::PutMemo { key, .. }
@@ -339,6 +342,7 @@ impl OptimisticOp {
             OptimisticOp::ApplyDocUpdate { update, .. } => update.len(),
             OptimisticOp::PutCrdtMv { value, .. } => value.as_value().map_or(0, |v| v.len()),
             OptimisticOp::DeleteCrdtLww { .. }
+            | OptimisticOp::DeleteDoc { .. }
             | OptimisticOp::DeleteLocal { .. }
             | OptimisticOp::DeleteMemo { .. } => 0,
         }
@@ -410,8 +414,19 @@ impl<P: PeerId> ReadTxn<P> {
             RecordValue::Scalar(ValueOrTombstone::Value(v)) => Some(v),
             RecordValue::Scalar(ValueOrTombstone::Tombstone) => None,
             RecordValue::Doc(b) => Some(b),
+            RecordValue::DocTombstone => None,
             RecordValue::MvRegister(mv) => mv.live_values().into_iter().next().map(|s| s.to_vec()),
         })
+    }
+
+    /// Scan all non-tombstone records matching `filter` (hides `Scalar(Tombstone)`,
+    /// all-tombstone `MvRegister`, and `DocTombstone`).
+    pub fn scan_live_prefix(&self, filter: &KeyPrefixFilter) -> Result<Vec<StoredRecord<P>>, StoreError> {
+        Ok(self
+            .scan_prefix(filter)?
+            .into_iter()
+            .filter(|rec| !rec.value.is_tombstone())
+            .collect())
     }
 
     pub fn scan_prefix(&self, filter: &KeyPrefixFilter) -> Result<Vec<StoredRecord<P>>, StoreError> {
@@ -702,6 +717,17 @@ impl<P: PeerId> OptimisticTxn<P> {
         self.push_op(OptimisticOp::ApplyDocUpdate { key, update })
     }
 
+    pub fn delete_doc(&mut self, key: Key) -> Result<&mut Self, StoreError> {
+        if key.prefix() != KeyPrefix::Docs {
+            return Err(StoreError::TxnModeMismatch {
+                key: key.to_string(),
+                prefix: key.prefix().to_string(),
+                txn_mode: "OptimisticTxn(docs:)",
+            });
+        }
+        self.push_op(OptimisticOp::DeleteDoc { key })
+    }
+
     pub fn put_local(&mut self, key: Key, value: Vec<u8>) -> Result<&mut Self, StoreError> {
         if key.prefix() != KeyPrefix::Locl {
             return Err(StoreError::TxnModeMismatch {
@@ -753,6 +779,21 @@ impl<P: PeerId> OptimisticTxn<P> {
             KeyPrefix::Docs => self.apply_doc_update(key, value),
             KeyPrefix::Locl => self.put_local(key, value),
             KeyPrefix::Memo => self.put_memo(key, value),
+            KeyPrefix::Sync => Err(StoreError::TxnModeMismatch {
+                key: key.to_string(),
+                prefix: key.prefix().to_string(),
+                txn_mode: "OptimisticTxn",
+            }),
+        }
+    }
+
+    /// Generic delete helper that routes by prefix and explicitly rejects `sync:`.
+    pub fn delete(&mut self, key: Key) -> Result<&mut Self, StoreError> {
+        match key.prefix() {
+            KeyPrefix::Crdt => self.delete_crdt_lww(key),
+            KeyPrefix::Docs => self.delete_doc(key),
+            KeyPrefix::Locl => self.delete_local(key),
+            KeyPrefix::Memo => self.delete_memo(key),
             KeyPrefix::Sync => Err(StoreError::TxnModeMismatch {
                 key: key.to_string(),
                 prefix: key.prefix().to_string(),
@@ -1371,6 +1412,14 @@ impl<P: PeerId> KvStore<P> {
         self.begin_read()?.get(key)
     }
 
+    pub fn get_live_value(&self, key: &Key) -> Result<Option<Vec<u8>>, StoreError> {
+        self.begin_read()?.get_live_value(key)
+    }
+
+    pub fn scan_live_prefix(&self, filter: &KeyPrefixFilter) -> Result<Vec<StoredRecord<P>>, StoreError> {
+        self.begin_read()?.scan_live_prefix(filter)
+    }
+
     pub fn put_memo_sync(&self, key: Key, value: Vec<u8>) -> Result<StoreChange<P>, StoreError> {
         if key.prefix() != KeyPrefix::Memo {
             return Err(StoreError::TxnModeMismatch {
@@ -1507,7 +1556,7 @@ impl<P: PeerId> KvStore<P> {
         rx.await.map_err(|_| StoreError::ActorClosed)?
     }
 
-    /// Purge `crdt:` and `sync:` tombstones whose HLC is older than `now - min_age`
+    /// Purge `crdt:`, `sync:`, and `docs:` tombstones whose HLC is older than `now - min_age`
     /// and persist the monotonic tombstone GC watermark in `META_TABLE`.
     pub async fn gc_tombstones(&self, min_age: Duration) -> Result<TombstoneGcReport, StoreError> {
         let now_ms = self.clock.local_now_ms();
@@ -1517,7 +1566,7 @@ impl<P: PeerId> KvStore<P> {
             .await
     }
 
-    /// Purge `crdt:` and `sync:` tombstones with `hlc <= cutoff_hlc` and persist the watermark.
+    /// Purge `crdt:`, `sync:`, and `docs:` tombstones with `hlc <= cutoff_hlc` and persist the watermark.
     pub async fn gc_tombstones_before(
         &self,
         cutoff_hlc: HlcTimestamp,
@@ -1637,14 +1686,7 @@ impl<P: PeerId> KvStore<P> {
                     total_records += 1;
                     match decode_record::<P>(k_guard.value(), v_guard.value()) {
                         Ok(rec) => {
-                            let is_tombstone = match &rec.value {
-                                RecordValue::Scalar(ValueOrTombstone::Tombstone) => true,
-                                RecordValue::MvRegister(mv) => {
-                                    !mv.siblings.is_empty()
-                                        && mv.siblings.iter().all(|s| s.value.is_tombstone())
-                                }
-                                _ => false,
-                            };
+                            let is_tombstone = rec.value.is_tombstone();
                             if is_tombstone {
                                 tombstone_records += 1;
                             } else {
@@ -2641,6 +2683,28 @@ fn stage_optimistic<P: PeerId>(
                     });
                 }
             }
+            OptimisticOp::DeleteDoc { key } => {
+                let hlc = clock.now();
+                let rec = StoredRecord {
+                    key: key.clone(),
+                    value: RecordValue::DocTombstone,
+                    meta: RecordMeta {
+                        hlc,
+                        author_id: clock.peer_id().clone(),
+                        updated_at_local_ms: local_ms,
+                        fencing_token: None,
+                    },
+                };
+                let encoded = encode_record(&rec)?;
+                let fp = Some(record_fingerprint(&rec));
+                overlay.insert(key.as_str().to_string(), rec.clone());
+                encoded_writes.push((key.as_str().to_string(), encoded, fp));
+                disk_changes.push(StoreChange {
+                    key: key.clone(),
+                    record: rec,
+                    is_remote: false,
+                });
+            }
             OptimisticOp::PutLocal { key, value } => {
                 let hlc = clock.now();
                 let rec = StoredRecord {
@@ -2784,7 +2848,10 @@ fn stage_apply_remote<P: PeerId>(
         // watermark when the key does not exist locally (it may have been deleted and GC'd).
         if tombstone_gc_watermark > 0
             && existing.is_none()
-            && matches!(incoming.key.prefix(), KeyPrefix::Crdt | KeyPrefix::Sync)
+            && matches!(
+                incoming.key.prefix(),
+                KeyPrefix::Crdt | KeyPrefix::Sync | KeyPrefix::Docs
+            )
             && incoming.meta.hlc.ntp64 <= tombstone_gc_watermark
         {
             rejected_stale_gc += 1;
@@ -2837,7 +2904,7 @@ fn stage_apply_remote<P: PeerId>(
                         kept_local += 1;
                     }
                 }
-                RecordValue::Doc(_) => {
+                RecordValue::Doc(_) | RecordValue::DocTombstone => {
                     return Err(StoreError::TxnModeMismatch {
                         key: incoming.key.to_string(),
                         prefix: incoming.key.prefix().to_string(),
@@ -2845,32 +2912,128 @@ fn stage_apply_remote<P: PeerId>(
                     });
                 }
             },
-            KeyPrefix::Docs => {
-                let Some(inc_bytes) = incoming.value.as_doc() else {
+            KeyPrefix::Docs => match &incoming.value {
+                RecordValue::Doc(inc_bytes) => match existing {
+                    None => {
+                        let (merged_bytes, _) = merge_doc_updates(None, inc_bytes)?;
+                        config.validate_value_len(merged_bytes.len(), metrics)?;
+                        let merged_rec = StoredRecord {
+                            key: incoming.key.clone(),
+                            value: RecordValue::Doc(merged_bytes),
+                            meta: incoming.meta,
+                        };
+                        let encoded = encode_record(&merged_rec)?;
+                        let fp = Some(record_fingerprint(&merged_rec));
+                        overlay.insert(merged_rec.key.as_str().to_string(), merged_rec.clone());
+                        encoded_writes.push((merged_rec.key.as_str().to_string(), encoded, fp));
+                        pending_writes.push((merged_rec.key.clone(), merged_rec));
+                    }
+                    Some(cur) => match &cur.value {
+                        RecordValue::Doc(local_bytes) => {
+                            let (merged_bytes, changed) = merge_doc_updates(Some(local_bytes), inc_bytes)?;
+                            config.validate_value_len(merged_bytes.len(), metrics)?;
+                            let inc_newer = matches!(
+                                compare_lww_order(
+                                    incoming.meta.hlc,
+                                    &incoming.meta.author_id,
+                                    cur.meta.hlc,
+                                    &cur.meta.author_id,
+                                ),
+                                std::cmp::Ordering::Greater
+                            );
+                            if changed || inc_newer {
+                                let winning_meta = if inc_newer {
+                                    incoming.meta
+                                } else {
+                                    RecordMeta {
+                                        hlc: cur.meta.hlc,
+                                        author_id: cur.meta.author_id,
+                                        updated_at_local_ms: incoming.meta.updated_at_local_ms,
+                                        fencing_token: None,
+                                    }
+                                };
+                                let merged_rec = StoredRecord {
+                                    key: incoming.key.clone(),
+                                    value: RecordValue::Doc(merged_bytes),
+                                    meta: winning_meta,
+                                };
+                                let encoded = encode_record(&merged_rec)?;
+                                let fp = Some(record_fingerprint(&merged_rec));
+                                overlay.insert(merged_rec.key.as_str().to_string(), merged_rec.clone());
+                                encoded_writes.push((merged_rec.key.as_str().to_string(), encoded, fp));
+                                pending_writes.push((merged_rec.key.clone(), merged_rec));
+                            } else {
+                                kept_local += 1;
+                            }
+                        }
+                        RecordValue::DocTombstone => match compare_lww_order(
+                            incoming.meta.hlc,
+                            &incoming.meta.author_id,
+                            cur.meta.hlc,
+                            &cur.meta.author_id,
+                        ) {
+                            std::cmp::Ordering::Greater => {
+                                // Clean rebuild from incoming doc with no old Yjs history.
+                                let (rebuilt_bytes, _) = merge_doc_updates(None, inc_bytes)?;
+                                config.validate_value_len(rebuilt_bytes.len(), metrics)?;
+                                let rebuilt_rec = StoredRecord {
+                                    key: incoming.key.clone(),
+                                    value: RecordValue::Doc(rebuilt_bytes),
+                                    meta: incoming.meta,
+                                };
+                                let encoded = encode_record(&rebuilt_rec)?;
+                                let fp = Some(record_fingerprint(&rebuilt_rec));
+                                overlay.insert(rebuilt_rec.key.as_str().to_string(), rebuilt_rec.clone());
+                                encoded_writes.push((rebuilt_rec.key.as_str().to_string(), encoded, fp));
+                                pending_writes.push((rebuilt_rec.key.clone(), rebuilt_rec));
+                            }
+                            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {
+                                kept_local += 1;
+                            }
+                        },
+                        _ => {
+                            return Err(StoreError::TxnModeMismatch {
+                                key: incoming.key.to_string(),
+                                prefix: incoming.key.prefix().to_string(),
+                                txn_mode: "remote docs:",
+                            });
+                        }
+                    },
+                },
+                RecordValue::DocTombstone => match existing {
+                    None => {
+                        let encoded = encode_record(&incoming)?;
+                        let fp = Some(record_fingerprint(&incoming));
+                        overlay.insert(incoming.key.as_str().to_string(), incoming.clone());
+                        encoded_writes.push((incoming.key.as_str().to_string(), encoded, fp));
+                        pending_writes.push((incoming.key.clone(), incoming));
+                    }
+                    Some(cur) => match compare_lww_order(
+                        incoming.meta.hlc,
+                        &incoming.meta.author_id,
+                        cur.meta.hlc,
+                        &cur.meta.author_id,
+                    ) {
+                        std::cmp::Ordering::Greater => {
+                            let encoded = encode_record(&incoming)?;
+                            let fp = Some(record_fingerprint(&incoming));
+                            overlay.insert(incoming.key.as_str().to_string(), incoming.clone());
+                            encoded_writes.push((incoming.key.as_str().to_string(), encoded, fp));
+                            pending_writes.push((incoming.key.clone(), incoming));
+                        }
+                        std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {
+                            kept_local += 1;
+                        }
+                    },
+                },
+                _ => {
                     return Err(StoreError::TxnModeMismatch {
                         key: incoming.key.to_string(),
                         prefix: incoming.key.prefix().to_string(),
                         txn_mode: "remote docs:",
                     });
-                };
-                let base_doc = existing.as_ref().and_then(|r| r.value.as_doc());
-                let (merged_bytes, changed) = merge_doc_updates(base_doc, inc_bytes)?;
-                config.validate_value_len(merged_bytes.len(), metrics)?;
-                if changed {
-                    let merged_rec = StoredRecord {
-                        key: incoming.key.clone(),
-                        value: RecordValue::Doc(merged_bytes),
-                        meta: incoming.meta,
-                    };
-                    let encoded = encode_record(&merged_rec)?;
-                    let fp = Some(record_fingerprint(&merged_rec));
-                    overlay.insert(merged_rec.key.as_str().to_string(), merged_rec.clone());
-                    encoded_writes.push((merged_rec.key.as_str().to_string(), encoded, fp));
-                    pending_writes.push((merged_rec.key.clone(), merged_rec));
-                } else {
-                    kept_local += 1;
                 }
-            }
+            },
             KeyPrefix::Sync => {
                 // Remote reconciliation / symmetric split-brain healing path:
                 // Higher fencing_token wins; on equal fencing_token, deterministically
@@ -3062,17 +3225,21 @@ fn stage_gc_tombstones<P: PeerId>(
                 continue;
             }
         };
-        if !matches!(rec.key.prefix(), KeyPrefix::Crdt | KeyPrefix::Sync) {
+        if !matches!(
+            rec.key.prefix(),
+            KeyPrefix::Crdt | KeyPrefix::Sync | KeyPrefix::Docs
+        ) {
             continue;
         }
         scanned += 1;
         let is_expired_tombstone = match &rec.value {
             RecordValue::Scalar(ValueOrTombstone::Tombstone) => rec.meta.hlc <= cutoff_hlc,
+            RecordValue::DocTombstone => rec.meta.hlc <= cutoff_hlc,
             RecordValue::MvRegister(mv) => {
                 !mv.siblings.is_empty()
                     && mv.siblings.iter().all(|s| s.value.is_tombstone() && s.hlc <= cutoff_hlc)
             }
-            _ => false,
+            RecordValue::Scalar(ValueOrTombstone::Value(_)) | RecordValue::Doc(_) => false,
         };
         if is_expired_tombstone {
             to_remove.push(k_str.to_string());

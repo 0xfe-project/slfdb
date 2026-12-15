@@ -1157,4 +1157,110 @@ mod tests {
         let err = store_a.apply_pessimistic_changeset(&cs_fork).await.unwrap_err();
         assert!(matches!(err, StoreError::PessimisticDivergence { token: 6, .. }), "got {err:?}");
     }
+
+    #[tokio::test]
+    async fn docs_tombstone_delete_read_hiding_persistence_and_fingerprint_determinism() {
+        use slfdb_core::{HlcTimestamp, RecordMeta, RecordValue, StoredRecord, ValueOrTombstone};
+
+        let tmp_dir = std::env::temp_dir();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = tmp_dir.join(format!("slfdb_doc_tomb_{nonce}.redb"));
+        let _ = std::fs::remove_file(&db_path);
+
+        let clock = Arc::new(HlcClock::new(TestPeer::new(1), Arc::new(SystemTimeSource)));
+        let key_del = Key::parse("docs:tomb_me").unwrap();
+        let key_del2 = Key::parse("docs:tomb_generic").unwrap();
+        let key_live = Key::parse("docs:alive").unwrap();
+
+        // Minimal valid empty Yjs V1 update ([0, 0])
+        let valid_empty_doc = vec![0u8, 0u8];
+
+        let fp_before_reopen = {
+            let store = KvStore::open_file(&db_path, Arc::clone(&clock)).unwrap();
+
+            let mut txn = store.begin_optimistic();
+            txn.apply_doc_update(key_del.clone(), valid_empty_doc.clone()).unwrap();
+            txn.apply_doc_update(key_del2.clone(), valid_empty_doc.clone()).unwrap();
+            txn.apply_doc_update(key_live.clone(), valid_empty_doc.clone()).unwrap();
+            txn.commit().await.unwrap();
+
+            // Delete via both delete_doc and generic OptimisticTxn::delete
+            let mut del_txn = store.begin_optimistic();
+            del_txn.delete_doc(key_del.clone()).unwrap();
+            del_txn.delete(key_del2.clone()).unwrap();
+            del_txn.commit().await.unwrap();
+
+            // Raw get sees DocTombstone; live read interfaces hide it
+            let raw_rec = store.get(&key_del).unwrap().unwrap();
+            assert_eq!(raw_rec.value, RecordValue::DocTombstone);
+            assert!(raw_rec.value.is_doc_tombstone());
+            assert!(raw_rec.value.is_tombstone());
+            assert_eq!(store.get_live_value(&key_del).unwrap(), None);
+            assert_eq!(store.get_live_value(&key_del2).unwrap(), None);
+            assert!(store.get_live_value(&key_live).unwrap().is_some());
+
+            let live_docs = store
+                .scan_live_prefix(&KeyPrefixFilter::parse("docs:").unwrap())
+                .unwrap();
+            assert_eq!(live_docs.len(), 1);
+            assert_eq!(live_docs[0].key, key_live);
+
+            let stats = store.storage_stats().unwrap();
+            assert_eq!(stats.total_records, 3);
+            assert_eq!(stats.live_records, 1);
+            assert_eq!(stats.tombstone_records, 2);
+
+            // Fingerprint determinism and domain separation
+            let hlc_a = HlcTimestamp::from_unix_ms(1_700_000_001_000);
+            let hlc_b = HlcTimestamp::from_unix_ms(1_700_000_002_000);
+            let doc_tomb_a = StoredRecord {
+                key: key_del.clone(),
+                value: RecordValue::DocTombstone,
+                meta: RecordMeta {
+                    hlc: hlc_a,
+                    author_id: TestPeer::new(1),
+                    updated_at_local_ms: 0,
+                    fencing_token: None,
+                },
+            };
+            let doc_tomb_a_dup = doc_tomb_a.clone();
+            let doc_tomb_b = StoredRecord {
+                meta: RecordMeta { hlc: hlc_b, ..doc_tomb_a.meta.clone() },
+                ..doc_tomb_a.clone()
+            };
+            let doc_live = StoredRecord {
+                value: RecordValue::Doc(valid_empty_doc.clone()),
+                ..doc_tomb_a.clone()
+            };
+            let scalar_tomb = StoredRecord {
+                value: RecordValue::Scalar(ValueOrTombstone::Tombstone),
+                ..doc_tomb_a.clone()
+            };
+            assert_eq!(record_fingerprint(&doc_tomb_a), record_fingerprint(&doc_tomb_a_dup));
+            assert_ne!(record_fingerprint(&doc_tomb_a), record_fingerprint(&doc_tomb_b));
+            assert_ne!(record_fingerprint(&doc_tomb_a), record_fingerprint(&doc_live));
+            assert_ne!(record_fingerprint(&doc_tomb_a), record_fingerprint(&scalar_tomb));
+
+            store.range_fingerprint(None, None).unwrap()
+        };
+
+        // Reopen from disk and verify DocTombstone + precomputed fingerprint survived restart
+        let reopened = KvStore::open_file(&db_path, Arc::clone(&clock)).unwrap();
+        assert_eq!(reopened.get(&key_del).unwrap().unwrap().value, RecordValue::DocTombstone);
+        assert_eq!(reopened.get_live_value(&key_del).unwrap(), None);
+        assert_eq!(
+            reopened
+                .scan_live_prefix(&KeyPrefixFilter::parse("docs:").unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(reopened.range_fingerprint(None, None).unwrap(), fp_before_reopen);
+
+        drop(reopened);
+        let _ = std::fs::remove_file(&db_path);
+    }
 }

@@ -183,6 +183,8 @@ pub enum RecordValue<P: PeerId> {
     MvRegister(MvRegisterState<P>),
     /// Yjs V1 binary document state (used by `docs:`).
     Doc(Vec<u8>),
+    /// HLC tombstone for a deleted `docs:` entry.
+    DocTombstone,
 }
 
 impl<P: PeerId> RecordValue<P> {
@@ -197,6 +199,21 @@ impl<P: PeerId> RecordValue<P> {
         match self {
             RecordValue::Doc(bytes) => Some(bytes.as_slice()),
             _ => None,
+        }
+    }
+
+    pub fn is_doc_tombstone(&self) -> bool {
+        matches!(self, RecordValue::DocTombstone)
+    }
+
+    pub fn is_tombstone(&self) -> bool {
+        match self {
+            RecordValue::Scalar(v) => v.is_tombstone(),
+            RecordValue::MvRegister(mv) => {
+                !mv.siblings.is_empty() && mv.siblings.iter().all(|s| s.value.is_tombstone())
+            }
+            RecordValue::Doc(_) => false,
+            RecordValue::DocTombstone => true,
         }
     }
 

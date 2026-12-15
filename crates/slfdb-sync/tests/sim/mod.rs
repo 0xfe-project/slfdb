@@ -1734,6 +1734,11 @@ pub fn compute_canonical_synced_hash<P: PeerId>(
                 let fp = doc_canonical_fingerprint(bytes);
                 hasher.update(&fp);
             }
+            RecordValue::DocTombstone => {
+                hasher.update(&[5]);
+                hasher.update(&rec.meta.hlc.ntp64.to_be_bytes());
+                hasher.update(rec.meta.author_id.as_canonical_bytes());
+            }
         }
         if let Some(tok) = rec.meta.fencing_token {
             hasher.update(&[9]);
@@ -1751,6 +1756,11 @@ fn snapshot_synced_map<P: PeerId>(store: &KvStore<P>) -> BTreeMap<String, [u8; 3
             match &rec.value {
                 RecordValue::Doc(b) => {
                     h.update(&doc_canonical_fingerprint(b));
+                }
+                RecordValue::DocTombstone => {
+                    h.update(&[5]);
+                    h.update(&rec.meta.hlc.ntp64.to_be_bytes());
+                    h.update(rec.meta.author_id.as_canonical_bytes());
                 }
                 RecordValue::Scalar(v) => {
                     h.update(format!("{v:?}").as_bytes());

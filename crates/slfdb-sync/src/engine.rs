@@ -1503,21 +1503,26 @@ where
                 let Ok(Some(rec)) = self.inner.store.get(&parsed_key) else {
                     return;
                 };
-                let Some(doc_bytes) = rec.value.as_doc() else {
-                    return;
-                };
-                let delta = if state_vector.is_empty() {
-                    doc_bytes.to_vec()
-                } else {
-                    match diff_doc_update(doc_bytes, &state_vector) {
-                        Ok(d) => d,
-                        Err(_) => doc_bytes.to_vec(),
+                let (delta, is_tombstone) = match &rec.value {
+                    RecordValue::Doc(doc_bytes) => {
+                        let delta = if state_vector.is_empty() {
+                            doc_bytes.to_vec()
+                        } else {
+                            match diff_doc_update(doc_bytes, &state_vector) {
+                                Ok(d) => d,
+                                Err(_) => doc_bytes.to_vec(),
+                            }
+                        };
+                        (delta, false)
                     }
+                    RecordValue::DocTombstone => (Vec::new(), true),
+                    _ => return,
                 };
                 let resp = SyncMessage::DocDeltaResp {
                     req_id,
                     key,
                     delta,
+                    is_tombstone,
                     hlc: rec.meta.hlc,
                     author_bytes: rec.meta.author_id.as_canonical_bytes().to_vec(),
                 };
@@ -1922,6 +1927,7 @@ where
 
         let SyncMessage::DocDeltaResp {
             delta,
+            is_tombstone,
             hlc,
             author_bytes,
             ..
@@ -1933,7 +1939,20 @@ where
         };
 
         let delta_len = delta.len();
-        if !delta.is_empty() {
+        if is_tombstone {
+            let author_id = P::from_canonical_bytes(&author_bytes)?;
+            let rec = StoredRecord {
+                key: key.clone(),
+                value: RecordValue::DocTombstone,
+                meta: RecordMeta {
+                    hlc,
+                    author_id,
+                    updated_at_local_ms: self.now_ms(),
+                    fencing_token: None,
+                },
+            };
+            self.inner.store.apply_remote_records(vec![rec]).await?;
+        } else if !delta.is_empty() {
             let author_id = P::from_canonical_bytes(&author_bytes)?;
             let rec = StoredRecord {
                 key: key.clone(),
