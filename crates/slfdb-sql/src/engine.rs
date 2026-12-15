@@ -1633,7 +1633,12 @@ fn build_df_context<P: PeerId>(
     let config = SessionConfig::new()
         .with_target_partitions(1)
         .with_information_schema(false);
-    let ctx = SessionContext::new_with_config(config);
+    let state = datafusion::execution::session_state::SessionStateBuilder::new()
+        .with_config(config)
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(CheckedArithmeticRule))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
     for schema in catalog.tables_by_name.values() {
         let indexes = catalog.get_indexes(schema.tid).to_vec();
         let overlay = staged
@@ -1896,5 +1901,85 @@ fn signed_int_ast(v: i64) -> SqlExpr {
             v.to_string(),
             false,
         )))
+    }
+}
+
+#[derive(Debug)]
+struct CheckedArithmeticRule;
+
+fn enable_checked_overflow(
+    expr: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> datafusion::common::Result<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::BinaryExpr;
+
+    let res = expr.transform_up(|node| {
+        let any_ref: &dyn std::any::Any = node.as_ref();
+        if let Some(bin) = any_ref.downcast_ref::<BinaryExpr>() {
+            if matches!(bin.op(), Operator::Plus | Operator::Minus | Operator::Multiply) {
+                let checked = BinaryExpr::new(
+                    Arc::clone(bin.left()),
+                    *bin.op(),
+                    Arc::clone(bin.right()),
+                )
+                .with_fail_on_overflow(true);
+                return Ok(Transformed::yes(Arc::new(checked)));
+            }
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(res.data)
+}
+
+impl datafusion::physical_optimizer::PhysicalOptimizerRule for CheckedArithmeticRule {
+    fn optimize(
+        &self,
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+        use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+
+        let transformed = plan.transform_up(|node| {
+            let any_ref: &dyn std::any::Any = node.as_ref();
+            if let Some(proj) = any_ref.downcast_ref::<ProjectionExec>() {
+                let new_exprs: Vec<ProjectionExpr> = proj
+                    .expr()
+                    .iter()
+                    .map(|pe| {
+                        Ok(ProjectionExpr {
+                            expr: enable_checked_overflow(Arc::clone(&pe.expr))?,
+                            alias: pe.alias.clone(),
+                        })
+                    })
+                    .collect::<datafusion::common::Result<_>>()?;
+                let new_proj = ProjectionExec::try_new(new_exprs, Arc::clone(proj.input()))?;
+                return Ok(Transformed::yes(Arc::new(new_proj)));
+            }
+            if let Some(filter) = any_ref.downcast_ref::<FilterExec>() {
+                let new_pred = enable_checked_overflow(Arc::clone(filter.predicate()))?;
+                let mut builder = FilterExecBuilder::new(new_pred, Arc::clone(filter.input()))
+                    .with_batch_size(filter.batch_size())
+                    .with_default_selectivity(filter.default_selectivity())
+                    .with_fetch(filter.fetch());
+                if let Some(proj) = filter.projection() {
+                    builder = builder.apply_projection_by_ref(Some(proj))?;
+                }
+                return Ok(Transformed::yes(Arc::new(builder.build()?)));
+            }
+            Ok(Transformed::no(node))
+        })?;
+        Ok(transformed.data)
+    }
+
+    fn name(&self) -> &str {
+        "slfdb_checked_arithmetic"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
     }
 }

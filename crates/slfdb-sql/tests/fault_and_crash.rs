@@ -24,11 +24,11 @@ async fn t_sql_fault_01_d2_d3_disk_full_rollback_and_expand_recovery() {
     let eng_a = SlfdbSqlEngine::with_sync_engine(cluster.node(0).engine.clone());
     let eng_b = SlfdbSqlEngine::with_sync_engine(cluster.node(1).engine.clone());
 
-    eng_a.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, payload TEXT) WITH (type = 'CRDT')").await.unwrap();
-    eng_a.execute("CREATE INDEX idx_items_p ON items (payload)").await.unwrap();
+    eng_a.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, tag TEXT, payload TEXT) WITH (type = 'CRDT')").await.unwrap();
+    eng_a.execute("CREATE INDEX idx_items_tag ON items (tag)").await.unwrap();
     eng_a.execute("CREATE TABLE docs_t (id TEXT PRIMARY KEY, doc JSON) WITH (type = 'DOCS')").await.unwrap();
     eng_a.execute("CREATE TABLE memo_t (id BIGINT PRIMARY KEY, v TEXT) WITH (type = 'MEMO')").await.unwrap();
-    eng_a.execute("INSERT INTO items VALUES (1, 'baseline')").await.unwrap();
+    eng_a.execute("INSERT INTO items VALUES (1, 't1', 'baseline')").await.unwrap();
     eng_a.execute(r#"INSERT INTO docs_t VALUES ('d1', '{"k":"base"}')"#).await.unwrap();
     cluster.heal_and_converge(10).await.unwrap();
 
@@ -40,7 +40,7 @@ async fn t_sql_fault_01_d2_d3_disk_full_rollback_and_expand_recovery() {
     let mut sess = eng_a.session();
     sess.execute("BEGIN").await.unwrap();
     for i in 10..20 {
-        sess.execute(&format!("INSERT INTO items VALUES ({i}, '{big_val}')")).await.unwrap();
+        sess.execute(&format!("INSERT INTO items VALUES ({i}, 'bulk', '{big_val}')")).await.unwrap();
     }
     let err1 = sess.execute("COMMIT").await.unwrap_err();
     assert!(err1.is_storage_full(), "expected StorageFull on bulk insert, got {err1:?}");
@@ -66,8 +66,8 @@ async fn t_sql_fault_01_d2_d3_disk_full_rollback_and_expand_recovery() {
     );
 
     // 4. Expand quota (D2 -> unlimited) and recover + converge with node B
-    cluster.node(0).backend.expand_quota(10 * 1024 * 1024);
-    eng_a.execute("INSERT INTO items VALUES (2, 'recovered')").await.unwrap();
+    cluster.node(0).backend.expand_quota(Some(10 * 1024 * 1024));
+    eng_a.execute("INSERT INTO items VALUES (2, 't2', 'recovered')").await.unwrap();
     eng_a.execute(r#"INSERT INTO docs_t VALUES ('d2', '{"ok":true}')"#).await.unwrap();
     cluster.heal_and_converge(10).await.unwrap();
 
