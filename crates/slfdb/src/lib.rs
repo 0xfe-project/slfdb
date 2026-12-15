@@ -11,3 +11,6 @@ pub use slfdb_watch as watch;
 
 #[cfg(feature = "iroh")]
 pub use slfdb_net_iroh as net_iroh;
+
+#[cfg(feature = "sql")]
+pub use slfdb_sql as sql;

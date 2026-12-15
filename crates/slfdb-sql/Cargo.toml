@@ -1,0 +1,43 @@
+[package]
+name = "slfdb-sql"
+version.workspace = true
+edition.workspace = true
+description = "SQL layer over slfdb powered by Apache DataFusion"
+
+[dependencies]
+slfdb-core = { path = "../slfdb-core" }
+slfdb-store = { path = "../slfdb-store" }
+slfdb-watch = { path = "../slfdb-watch" }
+slfdb-sync = { path = "../slfdb-sync" }
+
+async-trait = "0.1"
+blake3 = "1.8"
+chrono = "0.4"
+datafusion = { version = "56.0", default-features = false, features = [
+    "sql",
+    "nested_expressions",
+    "datetime_expressions",
+    "string_expressions",
+    "unicode_expressions",
+    "regex_expressions",
+    "encoding_expressions",
+    "crypto_expressions",
+    "math_expressions",
+    "recursive_protection",
+] }
+futures = "0.3"
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+y-octo = "0.5"
+
+[dev-dependencies]
+proptest = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+sqllogictest = "0.29"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }

@@ -1,0 +1,14 @@
+//! SQL layer over slfdb powered by Apache DataFusion.
+
+pub mod catalog;
+pub mod codec;
+pub mod engine;
+pub mod error;
+pub mod provider;
+pub mod txn;
+
+pub use catalog::{CatalogSnapshot, IndexDef, SqlColumn, TableSchema};
+pub use codec::{ColumnId, IndexId, SqlType, SqlValue, TableId, TableType};
+pub use engine::{QueryResult, SlfdbSession, SlfdbSqlEngine};
+pub use error::{SYNC_OFFLINE_HINT, SqlError, SqlResult};
+pub use txn::{DEFAULT_LOCK_TTL, LocalSyncCoordinator, SyncCoordinator, SyncEngineCoordinator, TxnMode};
