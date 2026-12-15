@@ -10,7 +10,7 @@ use slfdb_net_iroh::{
 };
 use slfdb_store::KvStore;
 use slfdb_sync::{
-    PeerPresence, PeerStatus, SyncConfig, SyncEngine, SyncMessage, TopicBroadcast, Transport,
+    PeerPresence, PeerStatus, SyncConfig, SyncEngine, SyncMessage, Transport,
     WireRecord, encode_to_frames,
 };
 use slfdb_watch::WatchBus;
@@ -132,16 +132,18 @@ async fn t_iroh_02_router_multiprotocol_gossip_and_slfdb_alpn() {
     let store_a = make_store(*t_a.local_peer());
     let store_b = make_store(*t_b.local_peer());
 
-    let eng_a = SyncEngine::new(
+    let eng_a = SyncEngine::with_broadcast(
         store_a.clone(),
         WatchBus::new(128),
         Arc::clone(&t_a),
         Arc::clone(&t_a),
+        Arc::clone(&t_a),
         SyncConfig::default(),
     );
-    let eng_b = SyncEngine::new(
+    let eng_b = SyncEngine::with_broadcast(
         store_b.clone(),
         WatchBus::new(128),
+        Arc::clone(&t_b),
         Arc::clone(&t_b),
         Arc::clone(&t_b),
         SyncConfig::default(),
@@ -160,7 +162,7 @@ async fn t_iroh_02_router_multiprotocol_gossip_and_slfdb_alpn() {
         "gossip mesh did not establish in time"
     );
 
-    // 1. Small crdt: and docs: updates travel over iroh-gossip via TopicBroadcast.
+    // 1. Small crdt: and docs: updates travel automatically over iroh-gossip via TopicBroadcast.
     let small_crdt_key = Key::parse("crdt:small_note").unwrap();
     let small_doc_key = Key::parse("docs:note1").unwrap();
     let doc_update = make_doc_update(1, "hello via gossip");
@@ -171,21 +173,6 @@ async fn t_iroh_02_router_multiprotocol_gossip_and_slfdb_alpn() {
         txn.apply_doc_update(small_doc_key.clone(), doc_update)
             .unwrap();
         txn.commit().await.unwrap();
-    }
-    let rec_crdt = store_a.get(&small_crdt_key).unwrap().unwrap();
-    let rec_doc = store_a.get(&small_doc_key).unwrap().unwrap();
-    let push_msg = SyncMessage::PushBatchReq {
-        batch_id: 9001,
-        cursor: 0,
-        total_batches: 1,
-        records: vec![
-            WireRecord::from_stored(&rec_crdt),
-            WireRecord::from_stored(&rec_doc),
-        ],
-    };
-    let frames = encode_to_frames(9001, &push_msg, 4096).unwrap();
-    for frame in frames {
-        t_a.broadcast_frame(frame).await.unwrap();
     }
 
     assert!(
@@ -200,10 +187,11 @@ async fn t_iroh_02_router_multiprotocol_gossip_and_slfdb_alpn() {
         .await,
         "small crdt:/docs: gossip broadcast was not applied on peer B"
     );
-    assert!(t_a.metrics().gossip_frames_sent >= 2);
-    assert!(t_b.metrics().gossip_frames_received >= 2);
+    assert!(t_a.metrics().gossip_frames_sent >= 1);
+    assert!(t_b.metrics().gossip_frames_received >= 1);
 
-    // 2. Large payload (96 KiB > 64 KiB gossip limit) travels over SLFDB_ALPN reconciliation.
+    // 2. Large payload (96 KiB > gossip inline limit) triggers GossipHint + SLFDB_ALPN pull.
+    let direct_sent_before = t_a.metrics().direct_frames_sent;
     let large_key = Key::parse("crdt:large_blob").unwrap();
     let large_val = vec![0x5Au8; 96 * 1024];
     {
@@ -212,16 +200,16 @@ async fn t_iroh_02_router_multiprotocol_gossip_and_slfdb_alpn() {
             .unwrap();
         txn.commit().await.unwrap();
     }
-    let direct_sent_before = t_a.metrics().direct_frames_sent;
-    let summary = eng_a.reconcile_with_peer(&peer_b).await.unwrap();
-    assert!(summary.records_sent >= 1 || summary.records_received >= 1);
-    assert_eq!(
-        store_b
-            .begin_read()
-            .unwrap()
-            .get_live_value(&large_key)
-            .unwrap(),
-        Some(large_val)
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            store_b
+                .begin_read()
+                .ok()
+                .and_then(|r| r.get_live_value(&large_key).ok().flatten())
+                == Some(large_val.clone())
+        })
+        .await,
+        "large payload was not pulled over SLFDB_ALPN"
     );
     assert!(t_a.metrics().direct_frames_sent > direct_sent_before);
     assert!(t_b.metrics().direct_frames_received > 0);

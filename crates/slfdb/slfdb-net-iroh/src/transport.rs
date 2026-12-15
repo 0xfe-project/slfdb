@@ -294,6 +294,8 @@ pub struct IrohTransport {
     online_peers: Arc<RwLock<HashSet<IrohPeerId>>>,
     inbox_tx: mpsc::Sender<(IrohPeerId, WireFrame)>,
     inbox_rx: Mutex<mpsc::Receiver<(IrohPeerId, WireFrame)>>,
+    broadcast_inbox_tx: mpsc::Sender<(IrohPeerId, WireFrame)>,
+    broadcast_inbox_rx: Mutex<mpsc::Receiver<(IrohPeerId, WireFrame)>>,
     nonce: AtomicU64,
     metrics: Arc<TransportMetricsAtomic>,
     shutdown_token: CancellationToken,
@@ -367,6 +369,7 @@ impl IrohTransport {
         let gossip_neighbors = Arc::new(RwLock::new(HashSet::new()));
         let online_peers = Arc::new(RwLock::new(HashSet::new()));
         let (inbox_tx, inbox_rx) = mpsc::channel(2048);
+        let (broadcast_inbox_tx, broadcast_inbox_rx) = mpsc::channel(2048);
         let metrics = Arc::new(TransportMetricsAtomic::default());
         let (admitted_tx, mut admitted_rx) = mpsc::channel::<AdmittedPeer>(128);
 
@@ -422,6 +425,8 @@ impl IrohTransport {
             online_peers,
             inbox_tx,
             inbox_rx: Mutex::new(inbox_rx),
+            broadcast_inbox_tx,
+            broadcast_inbox_rx: Mutex::new(broadcast_inbox_rx),
             nonce: AtomicU64::new(1),
             metrics,
             shutdown_token,
@@ -822,7 +827,7 @@ impl IrohTransport {
                                             continue;
                                         }
                                         this.metrics.gossip_frames_received.fetch_add(1, Ordering::Relaxed);
-                                        if this.inbox_tx.send((sender_peer, frame)).await.is_err() {
+                                        if this.broadcast_inbox_tx.send((sender_peer, frame)).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1005,5 +1010,13 @@ impl TopicBroadcast<IrohPeerId> for IrohTransport {
             .map_err(|e| SyncError::Transport(e.to_string()))?;
         self.metrics.gossip_frames_sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    async fn recv_broadcast(&self) -> Option<(IrohPeerId, WireFrame)> {
+        let mut rx = self.broadcast_inbox_rx.lock().await;
+        tokio::select! {
+            _ = self.shutdown_token.cancelled() => None,
+            item = rx.recv() => item,
+        }
     }
 }
