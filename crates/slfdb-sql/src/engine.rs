@@ -20,8 +20,8 @@ use slfdb_store::{KvStore, ListenerId, ReadTxn, StoreChange};
 use slfdb_sync::{PeerPresence, PeerStatus, SyncEngine, TopicBroadcast, Transport};
 
 use crate::catalog::{
-    AlterEffect, CatalogSnapshot, HIDDEN_PK_COL_NAME, LocalTableIndexes, TableSchema,
-    apply_alter_table_op, build_index_def, build_table_schema, normalize_ident,
+    AlterEffect, CatalogSnapshot, HIDDEN_PK_COL_NAME, LocalTableIndexes, SchemaConflictInfo,
+    TableSchema, apply_alter_table_op, build_index_def, build_table_schema, normalize_ident,
     normalize_object_name, persist_local_indexes, persist_table_schema, remove_local_indexes,
     remove_table_schema,
 };
@@ -35,8 +35,8 @@ use crate::provider::{SlfdbTableProvider, record_batches_to_rows};
 use crate::txn::{
     ActiveTxn, DEFAULT_LOCK_TTL, LocalSessionLocks, LocalSyncCoordinator, RowReader,
     SavepointFrame, SyncCoordinator, SyncEngineCoordinator, TxnMode, commit_active_txn,
-    ensure_sync_lock, rebuild_table_indexes, stage_delete, stage_insert, stage_update,
-    sync_lock_prefix_for_row,
+    ensure_sync_lock, rebuild_table_indexes, stage_delete, stage_insert, stage_insert_with_unknown,
+    stage_update, sync_lock_prefix_for_row,
 };
 
 const SQL_PARSER_RECURSION_LIMIT: usize = 64;
@@ -79,6 +79,7 @@ struct EngineInner<P: PeerId> {
     next_session_id: AtomicU64,
     lock_ttl: Duration,
     enable_pushdown: AtomicBool,
+    allow_destructive_ddl: AtomicBool,
     dirty_index_tids: Arc<Mutex<HashSet<TableId>>>,
     _listener_id: ListenerId,
 }
@@ -154,6 +155,7 @@ impl<P: PeerId> SlfdbSqlEngine<P> {
                 next_session_id: AtomicU64::new(1),
                 lock_ttl,
                 enable_pushdown: AtomicBool::new(true),
+                allow_destructive_ddl: AtomicBool::new(false),
                 dirty_index_tids,
                 _listener_id: listener_id,
             }),
@@ -162,12 +164,15 @@ impl<P: PeerId> SlfdbSqlEngine<P> {
 
     /// Return a new engine handle sharing the same store & coordinator with a custom lock TTL.
     pub fn with_lock_ttl(&self, ttl: Duration) -> Self {
-        Self::build(
+        let eng = Self::build(
             self.inner.store.clone(),
             Arc::clone(&self.inner.sync_coord),
             self.inner.local_sync_coord.clone(),
             ttl,
-        )
+        );
+        eng.set_allow_destructive_ddl(self.allows_destructive_ddl());
+        eng.set_pushdown_enabled(self.is_pushdown_enabled());
+        eng
     }
 
     pub fn store(&self) -> &KvStore<P> {
@@ -180,6 +185,62 @@ impl<P: PeerId> SlfdbSqlEngine<P> {
 
     pub fn is_pushdown_enabled(&self) -> bool {
         self.inner.enable_pushdown.load(Ordering::SeqCst)
+    }
+
+    /// Enable or disable destructive DDL (`DROP TABLE`, `DROP COLUMN`, `RENAME COLUMN`,
+    /// `RENAME TO`) on synced tables (`SYNC`, `CRDT`, `DOCS`). Disabled by default to
+    /// protect offline peers during rolling upgrades. `LOCL` and `MEMO` tables are never restricted.
+    pub fn set_allow_destructive_ddl(&self, allow: bool) {
+        self.inner
+            .allow_destructive_ddl
+            .store(allow, Ordering::SeqCst);
+    }
+
+    pub fn allows_destructive_ddl(&self) -> bool {
+        self.inner.allow_destructive_ddl.load(Ordering::SeqCst)
+    }
+
+    /// Inspect all currently unresolved irreconcilable schema conflicts in the catalog.
+    pub fn schema_conflicts(&self) -> SqlResult<BTreeMap<String, SchemaConflictInfo>> {
+        let rt = self.inner.store.begin_read()?;
+        let catalog = CatalogSnapshot::load(&rt)?;
+        Ok(catalog.conflicts)
+    }
+
+    /// Resolve a catalog schema conflict by persisting `chosen` as the authoritative
+    /// TableSchema, collapsing the MV-Register siblings for that table.
+    pub async fn resolve_schema_conflict(
+        &self,
+        table_name: &str,
+        chosen: TableSchema,
+    ) -> SqlResult<()> {
+        let rt = self.inner.store.begin_read()?;
+        let catalog = CatalogSnapshot::load(&rt)?;
+        drop(rt);
+        let Some(conflict) = catalog.conflicts.get(table_name) else {
+            return Err(SqlError::TableNotFound(format!(
+                "no schema conflict found for table '{table_name}'"
+            )));
+        };
+        if chosen.tid != conflict.tid {
+            return Err(SqlError::InvalidDdl(format!(
+                "resolved schema tid {:08x} does not match conflicted table '{}' tid {:08x}",
+                chosen.tid, table_name, conflict.tid
+            )));
+        }
+        chosen.check_reader_version()?;
+        let mut resolved = chosen;
+        let max_ver = conflict
+            .variants
+            .iter()
+            .map(|v| v.schema_version)
+            .max()
+            .unwrap_or(0);
+        if resolved.schema_version <= max_ver {
+            resolved.schema_version = max_ver.saturating_add(1);
+        }
+        persist_table_schema(&self.inner.store, &resolved).await?;
+        Ok(())
     }
 
     pub fn set_local_status(&self, status: PeerStatus) {
@@ -203,6 +264,7 @@ impl<P: PeerId> SlfdbSqlEngine<P> {
             active_txn: None,
             pushdown_override: None,
             lock_ttl_override: None,
+            allow_destructive_ddl_override: None,
         }
     }
 
@@ -299,6 +361,7 @@ pub struct SlfdbSession<P: PeerId> {
     active_txn: Option<ActiveTxn<P>>,
     pushdown_override: Option<bool>,
     lock_ttl_override: Option<Duration>,
+    allow_destructive_ddl_override: Option<bool>,
 }
 
 impl<P: PeerId> Drop for SlfdbSession<P> {
@@ -342,6 +405,15 @@ impl<P: PeerId> SlfdbSession<P> {
         self.lock_ttl_override = Some(ttl);
     }
 
+    pub fn set_allow_destructive_ddl(&mut self, allow: bool) {
+        self.allow_destructive_ddl_override = Some(allow);
+    }
+
+    fn allows_destructive_ddl(&self) -> bool {
+        self.allow_destructive_ddl_override
+            .unwrap_or_else(|| self.engine.allows_destructive_ddl())
+    }
+
     fn pushdown_enabled(&self) -> bool {
         self.pushdown_override
             .unwrap_or_else(|| self.engine.is_pushdown_enabled())
@@ -362,16 +434,32 @@ impl<P: PeerId> SlfdbSession<P> {
         sql: &str,
         params: &[SqlValue],
     ) -> SqlResult<QueryResult> {
+        let mut remaining = sql.trim();
+        let mut last = QueryResult::empty(0);
+        // Strip and execute any leading PRAGMA statements directly so unquoted boolean/ON/OFF
+        // values work both standalone and in multi-statement scripts.
+        while let Some((pragma_stmt, rest)) = split_leading_pragma(remaining) {
+            if let Some(res) = self.try_exec_custom_pragma(pragma_stmt)? {
+                last = res;
+                remaining = rest.trim();
+                continue;
+            }
+            break;
+        }
+        if remaining.is_empty() {
+            return Ok(last);
+        }
+
         let dialect = GenericDialect {};
         let mut stmts = Parser::new(&dialect)
             .with_recursion_limit(SQL_PARSER_RECURSION_LIMIT)
-            .try_with_sql(sql)
+            .try_with_sql(remaining)
             .map_err(|e| SqlError::SqlParse(e.to_string()))?
             .parse_statements()
             .map_err(|e| SqlError::SqlParse(e.to_string()))?;
 
         if stmts.is_empty() {
-            return Ok(QueryResult::empty(0));
+            return Ok(last);
         }
 
         if !params.is_empty() {
@@ -380,7 +468,6 @@ impl<P: PeerId> SlfdbSession<P> {
             }
         }
 
-        let mut last = QueryResult::empty(0);
         for stmt in stmts {
             last = self.execute_statement(stmt).await?;
         }
@@ -419,6 +506,7 @@ impl<P: PeerId> SlfdbSession<P> {
                 self.exec_create_index(&ci).await
             }
             Statement::Truncate(trunc) => self.exec_truncate(&trunc).await,
+            Statement::Pragma { name, value, .. } => self.exec_pragma(&name, value.as_ref()),
             Statement::Insert(ins) => self.exec_insert(&ins).await,
             Statement::Update(upd) => self.exec_update(&upd).await,
             Statement::Delete(del) => self.exec_delete(&del).await,
@@ -427,6 +515,105 @@ impl<P: PeerId> SlfdbSession<P> {
                 "unsupported SQL statement: {other}"
             ))),
         }
+    }
+
+    fn try_exec_custom_pragma(&mut self, sql: &str) -> SqlResult<Option<QueryResult>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(first) = parts.next() else {
+            return Ok(None);
+        };
+        if !first.eq_ignore_ascii_case("PRAGMA") {
+            return Ok(None);
+        }
+        // Only intercept single-statement PRAGMA; multi-statement scripts fall through to parser.
+        if trimmed.contains(';') {
+            return Ok(None);
+        }
+        let rest = parts.next().unwrap_or("").trim();
+        if rest.is_empty() {
+            return Err(SqlError::SqlParse("PRAGMA missing option name".into()));
+        }
+        let (raw_name, raw_val) = if let Some((k, v)) = rest.split_once('=') {
+            (k.trim(), Some(v.trim()))
+        } else if let Some(lp) = rest.find('(') {
+            if !rest.ends_with(')') {
+                return Err(SqlError::SqlParse(format!("invalid PRAGMA syntax: {sql}")));
+            }
+            (rest[..lp].trim(), Some(rest[lp + 1..rest.len() - 1].trim()))
+        } else {
+            (rest, None)
+        };
+        let key = raw_name
+            .trim_matches('"')
+            .trim_matches('`')
+            .to_ascii_lowercase();
+        if key == "allow_destructive_ddl" {
+            let Some(v) = raw_val else {
+                return Err(SqlError::InvalidDdl(
+                    "PRAGMA allow_destructive_ddl requires a boolean value (true/false/ON/OFF/1/0)"
+                        .into(),
+                ));
+            };
+            let parsed = parse_pragma_bool(v)?;
+            self.set_allow_destructive_ddl(parsed);
+            return Ok(Some(QueryResult::empty(0)));
+        }
+        Ok(None)
+    }
+
+    fn exec_pragma(
+        &mut self,
+        name: &ObjectName,
+        value: Option<&ValueWithSpan>,
+    ) -> SqlResult<QueryResult> {
+        let key = normalize_object_name(name)?.to_ascii_lowercase();
+        match key.as_str() {
+            "allow_destructive_ddl" => {
+                let Some(val) = value else {
+                    return Err(SqlError::InvalidDdl(
+                        "PRAGMA allow_destructive_ddl requires a boolean value (true/false/ON/OFF/1/0)"
+                            .into(),
+                    ));
+                };
+                let raw = match &val.value {
+                    SqlParserValue::SingleQuotedString(s)
+                    | SqlParserValue::DoubleQuotedString(s)
+                    | SqlParserValue::Number(s, _) => s.as_str(),
+                    SqlParserValue::Boolean(b) => {
+                        self.set_allow_destructive_ddl(*b);
+                        return Ok(QueryResult::empty(0));
+                    }
+                    other => {
+                        return Err(SqlError::InvalidDdl(format!(
+                            "invalid value '{other}' for PRAGMA allow_destructive_ddl"
+                        )));
+                    }
+                };
+                let parsed = parse_pragma_bool(raw)?;
+                self.set_allow_destructive_ddl(parsed);
+                Ok(QueryResult::empty(0))
+            }
+            other => Err(SqlError::Unsupported(format!(
+                "unsupported PRAGMA '{other}'"
+            ))),
+        }
+    }
+
+    fn check_destructive_ddl_allowed(
+        &self,
+        schema: &TableSchema,
+        operation: &str,
+        reason: &str,
+    ) -> SqlResult<()> {
+        if schema.table_type.is_synced() && !self.allows_destructive_ddl() {
+            return Err(SqlError::DestructiveDdlBlocked {
+                table: schema.name.clone(),
+                operation: operation.to_string(),
+                reason: reason.to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn reject_ddl_in_txn(&self, op: &str) -> SqlResult<()> {
@@ -600,11 +787,20 @@ impl<P: PeerId> SlfdbSession<P> {
                         CatalogSnapshot::load(&rt)?
                     };
                     let Some(schema) = catalog.tables_by_name.get(&name).cloned() else {
+                        if let Some(info) = catalog.conflicts.get(&name) {
+                            return Err(SqlError::SchemaConflict(info.reason.clone()));
+                        }
                         if if_exists {
                             continue;
                         }
                         return Err(SqlError::TableNotFound(name));
                     };
+                    schema.check_reader_version()?;
+                    self.check_destructive_ddl_allowed(
+                        &schema,
+                        "DROP TABLE",
+                        "dropping a synced table can discard data or race with offline peers still writing to it",
+                    )?;
                     self.purge_table_rows(&schema).await?;
                     self.purge_table_indexes(schema.tid).await?;
                     remove_local_indexes(&self.engine.inner.store, schema.tid).await?;
@@ -674,6 +870,30 @@ impl<P: PeerId> SlfdbSession<P> {
         let mut changed = false;
 
         for op in operations {
+            match op {
+                AlterTableOperation::DropColumn { .. } => {
+                    self.check_destructive_ddl_allowed(
+                        &schema,
+                        "ALTER TABLE ... DROP COLUMN",
+                        "dropping a column on a synced table can break older offline peers expecting that column",
+                    )?;
+                }
+                AlterTableOperation::RenameColumn { .. } => {
+                    self.check_destructive_ddl_allowed(
+                        &schema,
+                        "ALTER TABLE ... RENAME COLUMN",
+                        "renaming a column on a synced table can cause schema conflicts and break queries on older peers",
+                    )?;
+                }
+                AlterTableOperation::RenameTable { .. } => {
+                    self.check_destructive_ddl_allowed(
+                        &schema,
+                        "ALTER TABLE ... RENAME TO",
+                        "renaming a synced table can cause schema conflicts and break queries on older peers",
+                    )?;
+                }
+                _ => {}
+            }
             match apply_alter_table_op(&mut schema, op, &existing_names)? {
                 AlterEffect::NoOp => {}
                 AlterEffect::Modified => {
@@ -921,9 +1141,10 @@ impl<P: PeerId> SlfdbSession<P> {
             let catalog = CatalogSnapshot::load(&txn.read_txn)?;
             for tname in &referenced_tables {
                 if let Some(schema) = catalog.tables_by_name.get(tname) {
+                    schema.check_reader_version()?;
                     txn.check_and_bind_table(schema, false)?;
-                } else if let Some(msg) = catalog.conflicts.get(tname) {
-                    return Err(SqlError::SchemaConflict(msg.clone()));
+                } else if let Some(info) = catalog.conflicts.get(tname) {
+                    return Err(SqlError::SchemaConflict(info.reason.clone()));
                 }
             }
             let read_txn_arc = Arc::new(self.engine.inner.store.begin_read()?);
@@ -939,8 +1160,10 @@ impl<P: PeerId> SlfdbSession<P> {
         let read_txn = Arc::new(self.engine.inner.store.begin_read()?);
         let catalog = CatalogSnapshot::load(&read_txn)?;
         for tname in &referenced_tables {
-            if let Some(msg) = catalog.conflicts.get(tname) {
-                return Err(SqlError::SchemaConflict(msg.clone()));
+            if let Some(schema) = catalog.tables_by_name.get(tname) {
+                schema.check_reader_version()?;
+            } else if let Some(info) = catalog.conflicts.get(tname) {
+                return Err(SqlError::SchemaConflict(info.reason.clone()));
             }
         }
         let ctx = build_df_context(
@@ -1600,7 +1823,10 @@ impl<P: PeerId> SlfdbSession<P> {
             updates.into_iter().zip(existing_rows.into_iter())
         {
             if old_pk != new_pk {
-                stage_insert(&peer, &schema, txn, new_pk, new_cols)?;
+                let unknown = existing_opt
+                    .map(|e| e.unknown_cols)
+                    .unwrap_or_default();
+                stage_insert_with_unknown(&peer, &schema, txn, new_pk, new_cols, unknown)?;
             } else if let Some(existing) = existing_opt {
                 stage_update(
                     &peer,
@@ -1669,6 +1895,45 @@ async fn execute_df_sql(ctx: &SessionContext, sql: &str) -> SqlResult<QueryResul
         batches,
         rows_affected: 0,
     })
+}
+
+fn split_leading_pragma(sql: &str) -> Option<(&str, &str)> {
+    let trimmed = sql.trim_start();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("PRAGMA") {
+        return None;
+    }
+    if trimmed.len() > 6 && !trimmed.as_bytes()[6].is_ascii_whitespace() {
+        return None;
+    }
+    // Find first semicolon outside single/double quotes.
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ';' if !in_single && !in_double => {
+                return Some((&trimmed[..idx], &trimmed[idx + 1..]));
+            }
+            _ => {}
+        }
+    }
+    Some((trimmed, ""))
+}
+
+fn parse_pragma_bool(raw: &str) -> SqlResult<bool> {
+    let cleaned = raw
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"')
+        .trim();
+    match cleaned.to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" => Ok(true),
+        "false" | "off" | "0" | "no" => Ok(false),
+        other => Err(SqlError::InvalidDdl(format!(
+            "invalid boolean value '{other}' for PRAGMA allow_destructive_ddl; expected true/false/ON/OFF/1/0"
+        ))),
+    }
 }
 
 fn quote_ident(name: &str) -> String {

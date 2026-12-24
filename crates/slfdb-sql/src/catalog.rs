@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
@@ -21,6 +21,11 @@ pub const SYNCED_CATALOG_PREFIX: &str = "crdt:sql/catalog/t/";
 pub const LOCAL_CATALOG_PREFIX: &str = "locl:sql/catalog/t/";
 pub const LOCAL_INDEX_META_PREFIX: &str = "locl:sql/indexes/t/";
 pub const HIDDEN_PK_COL_NAME: &str = "__slfdb_rowid";
+pub const CURRENT_SQL_READER_VERSION: u32 = 1;
+
+fn default_reader_version() -> u32 {
+    CURRENT_SQL_READER_VERSION
+}
 
 /// Normalized SQL identifier: unquoted identifiers are lowercased; quoted ones preserve exact text.
 pub fn normalize_ident(ident: &Ident) -> String {
@@ -58,6 +63,39 @@ pub fn derive_table_id(canonical_name: &str, salt: u32) -> TableId {
     let h = hasher.finalize();
     let raw = u32::from_be_bytes(h.as_bytes()[0..4].try_into().unwrap());
     if raw == 0 { 1 } else { raw }
+}
+
+/// Deterministic non-zero ColumnId derived from (tid, canonical_col_name, optional salt)
+/// via BLAKE3 so offline nodes adding distinct or identical columns converge without collisions.
+pub fn derive_column_id(tid: TableId, canonical_col_name: &str, salt: u32) -> ColumnId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"slfdb-sql-cid-v1:");
+    hasher.update(&tid.to_be_bytes());
+    hasher.update(canonical_col_name.as_bytes());
+    if salt > 0 {
+        hasher.update(&salt.to_be_bytes());
+    }
+    let h = hasher.finalize();
+    let raw = u32::from_be_bytes(h.as_bytes()[0..4].try_into().unwrap());
+    if raw == 0 { 1 } else { raw }
+}
+
+/// Allocate a collision-free deterministic ColumnId skipping 0 and any occupied live/dropped cids.
+pub fn allocate_column_id(
+    tid: TableId,
+    canonical_col_name: &str,
+    occupied_cids: &BTreeSet<ColumnId>,
+) -> SqlResult<ColumnId> {
+    let mut salt = 0u32;
+    loop {
+        let candidate = derive_column_id(tid, canonical_col_name, salt);
+        if candidate != crate::codec::ROW_PRESENCE_CID && !occupied_cids.contains(&candidate) {
+            return Ok(candidate);
+        }
+        salt = salt
+            .checked_add(1)
+            .ok_or_else(|| SqlError::InvalidDdl("exhausted column id salt space".into()))?;
+    }
 }
 
 pub fn catalog_key(table_type: TableType, tid: TableId) -> Key {
@@ -113,6 +151,19 @@ pub struct TableSchema {
     pub next_cid: ColumnId,
     pub has_hidden_pk: bool,
     pub schema_version: u64,
+    #[serde(default)]
+    pub dropped_cids: BTreeSet<ColumnId>,
+    #[serde(default = "default_reader_version")]
+    pub min_reader_version: u32,
+}
+
+/// Details of an irreconcilable MV-Register schema conflict for a synced table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaConflictInfo {
+    pub table_name: String,
+    pub tid: TableId,
+    pub reason: String,
+    pub variants: Vec<TableSchema>,
 }
 
 impl TableSchema {
@@ -125,6 +176,28 @@ impl TableSchema {
             && self.columns == other.columns
             && self.pk_columns == other.pk_columns
             && self.has_hidden_pk == other.has_hidden_pk
+            && self.dropped_cids == other.dropped_cids
+    }
+
+    /// Return an error if this schema requires a newer SQL engine reader version.
+    pub fn check_reader_version(&self) -> SqlResult<()> {
+        if self.min_reader_version > CURRENT_SQL_READER_VERSION {
+            return Err(SqlError::SchemaVersionTooNew {
+                table: self.name.clone(),
+                required: self.min_reader_version,
+                current: CURRENT_SQL_READER_VERSION,
+            });
+        }
+        Ok(())
+    }
+
+    /// Set of all ColumnIds currently live or previously dropped in this table.
+    pub fn occupied_cids(&self) -> BTreeSet<ColumnId> {
+        let mut set = self.dropped_cids.clone();
+        for c in &self.columns {
+            set.insert(c.cid);
+        }
+        set
     }
 
     pub fn crdt_policy_or_default(&self) -> CrdtPolicy {
@@ -415,10 +488,19 @@ pub fn build_table_schema(ct: &CreateTable, existing_tids: &HashSet<TableId>) ->
         return Err(SqlError::InvalidDdl("CREATE TABLE requires at least one column".into()));
     }
 
+    let mut salt = 0u32;
+    let tid = loop {
+        let candidate = derive_table_id(&table_name, salt);
+        if !existing_tids.contains(&candidate) {
+            break candidate;
+        }
+        salt = salt.saturating_add(1);
+    };
+
     let mut columns = Vec::with_capacity(ct.columns.len() + 1);
     let mut seen_names = HashSet::new();
+    let mut occupied_cids: BTreeSet<ColumnId> = BTreeSet::new();
     let mut inline_pk_cols: Vec<String> = Vec::new();
-    let mut next_cid: ColumnId = 1;
 
     for col_def in &ct.columns {
         let col_name = normalize_ident(&col_def.name);
@@ -455,8 +537,11 @@ pub fn build_table_schema(ct: &CreateTable, existing_tids: &HashSet<TableId>) ->
             }
         }
 
+        let cid = allocate_column_id(tid, &col_name, &occupied_cids)?;
+        occupied_cids.insert(cid);
+
         columns.push(SqlColumn {
-            cid: next_cid,
+            cid,
             name: col_name,
             sql_type,
             nullable,
@@ -464,9 +549,6 @@ pub fn build_table_schema(ct: &CreateTable, existing_tids: &HashSet<TableId>) ->
             is_pk,
             hidden: false,
         });
-        next_cid = next_cid
-            .checked_add(1)
-            .ok_or_else(|| SqlError::InvalidDdl("too many columns".into()))?;
     }
 
     if inline_pk_cols.len() > 1 {
@@ -526,10 +608,8 @@ pub fn build_table_schema(ct: &CreateTable, existing_tids: &HashSet<TableId>) ->
                 "DOCS table requires an explicit PRIMARY KEY".into(),
             ));
         }
-        let hidden_cid = next_cid;
-        next_cid = next_cid
-            .checked_add(1)
-            .ok_or_else(|| SqlError::InvalidDdl("too many columns".into()))?;
+        let hidden_cid = allocate_column_id(tid, HIDDEN_PK_COL_NAME, &occupied_cids)?;
+        occupied_cids.insert(hidden_cid);
         columns.push(SqlColumn {
             cid: hidden_cid,
             name: HIDDEN_PK_COL_NAME.to_string(),
@@ -569,14 +649,7 @@ pub fn build_table_schema(ct: &CreateTable, existing_tids: &HashSet<TableId>) ->
         }
     }
 
-    let mut salt = 0u32;
-    let tid = loop {
-        let candidate = derive_table_id(&table_name, salt);
-        if !existing_tids.contains(&candidate) {
-            break candidate;
-        }
-        salt = salt.saturating_add(1);
-    };
+    let next_cid = (columns.len() as u32).saturating_add(1);
 
     Ok(TableSchema {
         tid,
@@ -588,6 +661,8 @@ pub fn build_table_schema(ct: &CreateTable, existing_tids: &HashSet<TableId>) ->
         next_cid,
         has_hidden_pk,
         schema_version: 1,
+        dropped_cids: BTreeSet::new(),
+        min_reader_version: CURRENT_SQL_READER_VERSION,
     })
 }
 
@@ -641,11 +716,9 @@ pub fn apply_alter_table_op(
                     "cannot add NOT NULL column '{col_name}' without DEFAULT value"
                 )));
             }
-            let cid = schema.next_cid;
-            schema.next_cid = schema
-                .next_cid
-                .checked_add(1)
-                .ok_or_else(|| SqlError::InvalidDdl("too many columns".into()))?;
+            let occupied = schema.occupied_cids();
+            let cid = allocate_column_id(schema.tid, &col_name, &occupied)?;
+            schema.next_cid = schema.next_cid.saturating_add(1);
             schema.columns.push(SqlColumn {
                 cid,
                 name: col_name,
@@ -684,6 +757,7 @@ pub fn apply_alter_table_op(
                     )));
                 }
                 let removed = schema.columns.remove(pos);
+                schema.dropped_cids.insert(removed.cid);
                 dropped_cids.push(removed.cid);
             }
             if dropped_cids.is_empty() {
@@ -794,13 +868,242 @@ pub fn build_index_def(
     }))
 }
 
+/// Attempt to automatically merge concurrent MV-Register TableSchema siblings as a
+/// join-semilattice. Returns `Ok(merged)` when all siblings are structurally compatible
+/// (same tid, table_name, table_type, crdt_policy, pk_columns, has_hidden_pk, and no
+/// conflicting column definitions), or `Err(reason)` when an irreconcilable conflict exists.
+pub fn merge_table_schemas(variants: &[TableSchema]) -> Result<TableSchema, String> {
+    if variants.is_empty() {
+        return Err("no schema variants to merge".into());
+    }
+    if variants.len() == 1 {
+        return Ok(variants[0].clone());
+    }
+
+    let first = &variants[0];
+    for other in &variants[1..] {
+        if other.tid != first.tid {
+            return Err(format!(
+                "tid mismatch: {:08x} vs {:08x}",
+                first.tid, other.tid
+            ));
+        }
+        if other.name != first.name {
+            return Err(format!(
+                "conflicting table rename: '{}' vs '{}'",
+                first.name, other.name
+            ));
+        }
+        if other.table_type != first.table_type {
+            return Err(format!(
+                "table_type mismatch: {} vs {}",
+                first.table_type, other.table_type
+            ));
+        }
+        if other.crdt_policy != first.crdt_policy {
+            return Err(format!(
+                "crdt_policy mismatch: {:?} vs {:?}",
+                first.crdt_policy, other.crdt_policy
+            ));
+        }
+        if other.pk_columns != first.pk_columns || other.has_hidden_pk != first.has_hidden_pk {
+            return Err(format!(
+                "primary key mismatch for table '{}'",
+                first.name
+            ));
+        }
+    }
+
+    // 1. Union of dropped_cids (tombstone wins over live column with same cid).
+    let mut merged_dropped: BTreeSet<ColumnId> = BTreeSet::new();
+    for v in variants {
+        merged_dropped.extend(v.dropped_cids.iter().copied());
+    }
+
+    // 2. Collect live (non-dropped) columns across all variants, verifying compatibility.
+    let mut by_cid: BTreeMap<ColumnId, SqlColumn> = BTreeMap::new();
+    let mut name_to_cid: BTreeMap<String, ColumnId> = BTreeMap::new();
+
+    for v in variants {
+        for col in &v.columns {
+            if merged_dropped.contains(&col.cid) {
+                if col.is_pk {
+                    return Err(format!(
+                        "primary key column '{}' (cid={:08x}) appears in dropped_cids",
+                        col.name, col.cid
+                    ));
+                }
+                continue;
+            }
+            if let Some(existing) = by_cid.get(&col.cid) {
+                if existing != col {
+                    return Err(format!(
+                        "conflicting definition for cid={:08x} ('{}' vs '{}')",
+                        col.cid, existing.name, col.name
+                    ));
+                }
+            } else {
+                by_cid.insert(col.cid, col.clone());
+            }
+
+            if let Some(&prev_cid) = name_to_cid.get(&col.name) {
+                if prev_cid != col.cid {
+                    return Err(format!(
+                        "conflicting live column name '{}' mapped to different cids ({:08x} vs {:08x})",
+                        col.name, prev_cid, col.cid
+                    ));
+                }
+            } else {
+                name_to_cid.insert(col.name.clone(), col.cid);
+            }
+        }
+    }
+
+    // Ensure every PK column is still present.
+    for &pk_cid in &first.pk_columns {
+        if !by_cid.contains_key(&pk_cid) {
+            return Err(format!(
+                "missing primary key column cid={:08x} after merge",
+                pk_cid
+            ));
+        }
+    }
+
+    // 3. Deterministic, order-independent column ordering:
+    //    - Start with columns common to ALL variants (preserving their order from the canonical
+    //      base variant, breaking ties deterministically if orders differ).
+    //    - Append newly added / variant-specific columns sorted by (cid, name).
+    let mut common_cids: BTreeSet<ColumnId> = by_cid.keys().copied().collect();
+    for v in variants {
+        let v_cids: BTreeSet<ColumnId> = v
+            .columns
+            .iter()
+            .filter(|c| !merged_dropped.contains(&c.cid))
+            .map(|c| c.cid)
+            .collect();
+        common_cids.retain(|cid| v_cids.contains(cid));
+    }
+
+    // Choose a deterministic base variant (independent of MV-Register sibling iteration order):
+    // lowest schema_version first, then smallest column count, then lexicographic (cid, name) tuple.
+    let base_variant = variants
+        .iter()
+        .min_by(|a, b| {
+            a.schema_version
+                .cmp(&b.schema_version)
+                .then_with(|| a.columns.len().cmp(&b.columns.len()))
+                .then_with(|| {
+                    let ka = a.columns.iter().map(|c| (c.cid, c.name.as_str()));
+                    let kb = b.columns.iter().map(|c| (c.cid, c.name.as_str()));
+                    ka.cmp(kb)
+                })
+        })
+        .unwrap();
+
+    // Verify if all variants agree on relative order of common columns; if so preserve base order,
+    // otherwise fall back to PK columns first followed by (cid, name).
+    let base_common_order: Vec<ColumnId> = base_variant
+        .columns
+        .iter()
+        .map(|c| c.cid)
+        .filter(|cid| common_cids.contains(cid))
+        .collect();
+    let common_order_consistent = variants.iter().all(|v| {
+        let ord: Vec<ColumnId> = v
+            .columns
+            .iter()
+            .map(|c| c.cid)
+            .filter(|cid| common_cids.contains(cid))
+            .collect();
+        ord == base_common_order
+    });
+
+    let mut ordered_cols: Vec<SqlColumn> = Vec::with_capacity(by_cid.len());
+    let mut placed: BTreeSet<ColumnId> = BTreeSet::new();
+
+    if common_order_consistent {
+        for cid in base_common_order {
+            if let Some(col) = by_cid.get(&cid) {
+                ordered_cols.push(col.clone());
+                placed.insert(cid);
+            }
+        }
+    } else {
+        for &pk_cid in &first.pk_columns {
+            if let Some(col) = by_cid.get(&pk_cid) {
+                ordered_cols.push(col.clone());
+                placed.insert(pk_cid);
+            }
+        }
+    }
+
+    // Also handle strict subset/superset chain cleanly: if a single variant already contains
+    // every surviving column (e.g., Node A at v2, Node B at v2+v3), preserve its exact order
+    // for the extra columns when unique; otherwise sort remaining columns by (cid, name).
+    let superset_variants: Vec<&TableSchema> = variants
+        .iter()
+        .filter(|v| {
+            let v_cids: BTreeSet<ColumnId> = v
+                .columns
+                .iter()
+                .filter(|c| !merged_dropped.contains(&c.cid))
+                .map(|c| c.cid)
+                .collect();
+            v_cids.len() == by_cid.len()
+        })
+        .collect();
+
+    if superset_variants.len() == 1 && common_order_consistent {
+        for col in &superset_variants[0].columns {
+            if !merged_dropped.contains(&col.cid) && placed.insert(col.cid) {
+                ordered_cols.push(by_cid.get(&col.cid).unwrap().clone());
+            }
+        }
+    } else {
+        let mut remaining: Vec<SqlColumn> = by_cid
+            .iter()
+            .filter(|(cid, _)| !placed.contains(cid))
+            .map(|(_, col)| col.clone())
+            .collect();
+        remaining.sort_by(|a, b| a.cid.cmp(&b.cid).then_with(|| a.name.cmp(&b.name)));
+        ordered_cols.extend(remaining);
+    }
+
+    let max_schema_version = variants.iter().map(|v| v.schema_version).max().unwrap_or(1);
+    let max_min_reader_version = variants
+        .iter()
+        .map(|v| v.min_reader_version)
+        .max()
+        .unwrap_or(CURRENT_SQL_READER_VERSION);
+    let max_next_cid = variants
+        .iter()
+        .map(|v| v.next_cid)
+        .max()
+        .unwrap_or(1)
+        .max((ordered_cols.len() as u32).saturating_add(1));
+
+    Ok(TableSchema {
+        tid: first.tid,
+        name: first.name.clone(),
+        table_type: first.table_type,
+        crdt_policy: first.crdt_policy,
+        columns: ordered_cols,
+        pk_columns: first.pk_columns.clone(),
+        next_cid: max_next_cid,
+        has_hidden_pk: first.has_hidden_pk,
+        schema_version: max_schema_version,
+        dropped_cids: merged_dropped,
+        min_reader_version: max_min_reader_version,
+    })
+}
+
 /// Loaded catalog state from a KvStore snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct CatalogSnapshot {
     pub tables_by_name: BTreeMap<String, TableSchema>,
     pub tables_by_tid: HashMap<TableId, TableSchema>,
     pub indexes_by_tid: HashMap<TableId, LocalTableIndexes>,
-    pub conflicts: BTreeMap<String, String>,
+    pub conflicts: BTreeMap<String, SchemaConflictInfo>,
 }
 
 impl CatalogSnapshot {
@@ -849,24 +1152,39 @@ impl CatalogSnapshot {
                         .map_err(|e| SqlError::SqlCodec(format!("catalog decode error: {e}")))?;
                     decoded.push(schema);
                 }
-                let first = &decoded[0];
-                let all_compatible = decoded.iter().skip(1).all(|s| first.structurally_compatible(s));
-                if !all_compatible {
-                    let desc = format!(
-                        "concurrent conflicting CREATE TABLE definitions for '{}' (tid={:08x}): {} incompatible variants",
-                        first.name,
-                        first.tid,
-                        decoded.len()
-                    );
-                    snap.conflicts.insert(first.name.clone(), desc);
-                    return Ok(());
+                match merge_table_schemas(&decoded) {
+                    Ok(merged) => {
+                        snap.tables_by_tid.insert(merged.tid, merged.clone());
+                        snap.tables_by_name.insert(merged.name.clone(), merged);
+                    }
+                    Err(reason) => {
+                        // Record the conflict under every distinct table name present in the variants
+                        // so any lookup by any conflicting name surfaces SchemaConflict.
+                        let mut distinct_names: BTreeSet<String> = BTreeSet::new();
+                        for v in &decoded {
+                            distinct_names.insert(v.name.clone());
+                        }
+                        let tid = decoded[0].tid;
+                        for name in distinct_names {
+                            let desc = format!(
+                                "irreconcilable schema conflict for '{}' (tid={:08x}, {} variants): {}",
+                                name,
+                                tid,
+                                decoded.len(),
+                                reason
+                            );
+                            snap.conflicts.insert(
+                                name.clone(),
+                                SchemaConflictInfo {
+                                    table_name: name,
+                                    tid,
+                                    reason: desc,
+                                    variants: decoded.clone(),
+                                },
+                            );
+                        }
+                    }
                 }
-                let best = decoded
-                    .into_iter()
-                    .max_by_key(|s| s.schema_version)
-                    .unwrap();
-                snap.tables_by_tid.insert(best.tid, best.clone());
-                snap.tables_by_name.insert(best.name.clone(), best);
             }
             RecordValue::Scalar(ValueOrTombstone::Value(bytes)) => {
                 let schema: TableSchema = postcard::from_bytes(bytes)
@@ -880,12 +1198,15 @@ impl CatalogSnapshot {
     }
 
     pub fn get_table(&self, name: &str) -> SqlResult<&TableSchema> {
-        if let Some(msg) = self.conflicts.get(name) {
-            return Err(SqlError::SchemaConflict(msg.clone()));
+        if let Some(info) = self.conflicts.get(name) {
+            return Err(SqlError::SchemaConflict(info.reason.clone()));
         }
-        self.tables_by_name
+        let schema = self
+            .tables_by_name
             .get(name)
-            .ok_or_else(|| SqlError::TableNotFound(name.to_string()))
+            .ok_or_else(|| SqlError::TableNotFound(name.to_string()))?;
+        schema.check_reader_version()?;
+        Ok(schema)
     }
 
     pub fn get_indexes(&self, tid: TableId) -> &[IndexDef] {

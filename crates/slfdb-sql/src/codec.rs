@@ -13,11 +13,11 @@ pub const DOCS_ROOT_KEY: &str = "root";
 /// Fallback key inside root map when top-level JSON is not a JSON Object.
 const DOCS_SCALAR_KEY: &str = "__slfdb_scalar__";
 
-/// Column ID reserved for CRDT row-presence marker (c/0000).
-pub const ROW_PRESENCE_CID: u16 = 0;
+/// Column ID reserved for CRDT row-presence marker (c/00000000).
+pub const ROW_PRESENCE_CID: u32 = 0;
 
 pub type TableId = u32;
-pub type ColumnId = u16;
+pub type ColumnId = u32;
 pub type IndexId = u16;
 
 /// SQL table storage & synchronization type.
@@ -156,6 +156,31 @@ pub enum SqlValue {
 impl SqlValue {
     pub fn is_null(&self) -> bool {
         matches!(self, SqlValue::Null)
+    }
+
+    /// Returns true if this value is NULL or matches the exact runtime variant for `sql_type`.
+    pub fn matches_sql_type(&self, sql_type: SqlType) -> bool {
+        matches!(
+            (self, sql_type),
+            (SqlValue::Null, _)
+                | (SqlValue::Bool(_), SqlType::Bool)
+                | (SqlValue::Int8(_), SqlType::Int8)
+                | (SqlValue::Int16(_), SqlType::Int16)
+                | (SqlValue::Int32(_), SqlType::Int32)
+                | (SqlValue::Int64(_), SqlType::Int64)
+                | (SqlValue::UInt8(_), SqlType::UInt8)
+                | (SqlValue::UInt16(_), SqlType::UInt16)
+                | (SqlValue::UInt32(_), SqlType::UInt32)
+                | (SqlValue::UInt64(_), SqlType::UInt64)
+                | (SqlValue::Float32(_), SqlType::Float32)
+                | (SqlValue::Float64(_), SqlType::Float64)
+                | (SqlValue::Date32(_), SqlType::Date32)
+                | (SqlValue::TimestampMicros(_), SqlType::TimestampMicros)
+                | (SqlValue::Uuid(_), SqlType::Uuid)
+                | (SqlValue::Text(_), SqlType::Text)
+                | (SqlValue::Binary(_), SqlType::Binary)
+                | (SqlValue::Json(_), SqlType::Json)
+        )
     }
 
     /// Deterministic total ordering consistent with encode_scalar_ord.
@@ -374,7 +399,7 @@ pub fn format_tid(tid: TableId) -> String {
 
 #[inline]
 pub fn format_cid(cid: ColumnId) -> String {
-    format!("{cid:04x}")
+    format!("{cid:08x}")
 }
 
 #[inline]
@@ -443,13 +468,13 @@ pub fn encode_crdt_col_key_with_limit(
             "pk_ord must not contain '/' path separator".into(),
         ));
     }
-    let suffix = format!("t/{:08x}/r/{pk_ord}/c/{:04x}", tid, cid);
+    let suffix = format!("t/{:08x}/r/{pk_ord}/c/{:08x}", tid, cid);
     let key = Key::new(KeyPrefix::Crdt, suffix)?;
     validate_key_limit(&key, max_key_bytes)?;
     Ok(key)
 }
 
-/// Build CRDT row presence marker key: crdt:t/<tid>/r/<pk_ord>/c/0000.
+/// Build CRDT row presence marker key: crdt:t/<tid>/r/<pk_ord>/c/00000000.
 pub fn encode_crdt_presence_key(tid: TableId, pk_ord: &str) -> SqlResult<Key> {
     encode_crdt_col_key(tid, pk_ord, ROW_PRESENCE_CID)
 }
@@ -524,10 +549,10 @@ pub fn parse_crdt_key(key: &Key, tid: TableId) -> Option<(&str, ColumnId)> {
     let expected = format!("t/{:08x}/r/", tid);
     let rest = key.suffix().strip_prefix(&expected)?;
     let (pk_ord, cid_hex) = rest.split_once("/c/")?;
-    if pk_ord.contains('/') || cid_hex.len() != 4 {
+    if pk_ord.contains('/') || cid_hex.len() != 8 {
         return None;
     }
-    let cid = u16::from_str_radix(cid_hex, 16).ok()?;
+    let cid = u32::from_str_radix(cid_hex, 16).ok()?;
     Some((pk_ord, cid))
 }
 
@@ -876,7 +901,7 @@ pub fn decode_col_value(bytes: &[u8]) -> SqlResult<SqlValue> {
         .map_err(|e| SqlError::SqlCodec(format!("column decode failed: {e}")))
 }
 
-/// Payload stored in crdt:t/<tid>/r/<pk_ord>/c/0000 to mark row existence.
+/// Payload stored in crdt:t/<tid>/r/<pk_ord>/c/00000000 to mark row existence.
 pub const ROW_PRESENCE_VALUE: &[u8] = &[1u8];
 
 // ============================================================================

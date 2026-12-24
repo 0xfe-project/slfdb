@@ -7,7 +7,10 @@ pub mod error;
 pub mod provider;
 pub mod txn;
 
-pub use catalog::{CatalogSnapshot, IndexDef, SqlColumn, TableSchema};
+pub use catalog::{
+    CURRENT_SQL_READER_VERSION, CatalogSnapshot, IndexDef, SchemaConflictInfo, SqlColumn,
+    TableSchema, derive_column_id, merge_table_schemas,
+};
 pub use codec::{ColumnId, IndexId, SqlType, SqlValue, TableId, TableType};
 pub use engine::{QueryResult, SlfdbSession, SlfdbSqlEngine};
 pub use error::{SYNC_OFFLINE_HINT, SqlError, SqlResult};
