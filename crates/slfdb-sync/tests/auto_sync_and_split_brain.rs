@@ -683,3 +683,62 @@ async fn n3_harsh_network_auto_sync_deterministic_replay() {
         assert_eq!(n.engine.pending_request_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn patrol_auto_cleans_up_departed_peer_state_and_reassembly() {
+    let seed = Seed::from_env_or(0x2026_0007_0000_0007);
+    let profiles = [clean_profile(); 2];
+    let mut cfg = auto_sim_config();
+    cfg.anti_entropy_interval = Duration::from_millis(80);
+    cfg.reassembly_timeout = Duration::from_secs(60);
+    let cluster = AutoSimCluster::<TestPeerU64>::new(seed, &profiles, cfg);
+    cluster.net.set_faults_enabled(false);
+
+    let peer1 = cluster.node(1).peer.clone();
+
+    // Populate cached remote_state_hash and peer_statuses on node 0 via normal catch-up & gossip.
+    cluster.node(1).engine.catch_up_and_go_online().await.unwrap();
+    put_crdt(&cluster.node(1).store, "crdt:hello_patrol", b"v1")
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if cluster.node(0).engine.cached_peer_state_hash(&peer1).is_some()
+            && cluster.node(0).engine.metrics().peer_statuses >= 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cluster.node(0).engine.cached_peer_state_hash(&peer1).is_some(),
+        "node 0 did not cache remote state_hash for peer 1"
+    );
+    assert!(
+        cluster.node(0).engine.metrics().peer_statuses >= 1,
+        "node 0 did not record peer 1 status"
+    );
+
+    // Take peer 1 offline WITHOUT manually calling on_peer_disconnected().
+    cluster.net.set_node_offline(&peer1, true);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if cluster.node(0).engine.cached_peer_state_hash(&peer1).is_none()
+            && cluster.node(0).engine.metrics().peer_statuses == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cluster.node(0).engine.cached_peer_state_hash(&peer1).is_none(),
+        "patrol driver did not automatically clear departed peer state_hash"
+    );
+    assert_eq!(
+        cluster.node(0).engine.metrics().peer_statuses,
+        0,
+        "patrol driver did not purge departed peer from LockCoordinator peer_statuses"
+    );
+}

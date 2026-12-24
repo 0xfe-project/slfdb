@@ -4,6 +4,7 @@
 //! remain 100% decoupled from `iroh`.
 
 pub mod auth;
+pub mod persistence;
 pub mod relay;
 pub mod transport;
 
@@ -17,9 +18,15 @@ pub use auth::{
     Allowlist, INVITE_ALPN, INVITE_TICKET_PREFIX, INVITE_TICKET_VERSION, InviteTicket,
 };
 pub use iroh_gossip::TopicId;
+pub use persistence::{
+    CLUSTER_STATE_SCHEMA_VERSION, ClusterStateBackend, ClusterStateStore,
+    DEFAULT_CLUSTER_STATE_KEY, PersistedClusterState,
+};
 pub use relay::{CustomRelayEntry, ETA_OFFICIAL_RELAY_URL, RelaySettings};
 pub use transport::{
-    DEFAULT_CLUSTER_TOPIC_BYTES, IrohConfig, IrohTransport, IrohTransportMetrics,
+    DEFAULT_CLUSTER_TOPIC_BYTES, DEFAULT_MAX_CONCURRENT_DIALS, DEFAULT_RECONNECT_DIAL_TIMEOUT,
+    DEFAULT_RECONNECT_INITIAL_BACKOFF, DEFAULT_RECONNECT_MAX_BACKOFF, IrohConfig, IrohTransport,
+    IrohTransportMetrics, MIN_PEER_LIVENESS_TTL,
 };
 
 /// ALPN protocol identifier for slfdb sync over iroh.
@@ -39,6 +46,8 @@ pub enum IrohNetError {
     InvalidTicket(String),
     #[error("invite ticket rejected: {0}")]
     InviteRejected(String),
+    #[error("cluster state persistence error: {0}")]
+    Persistence(String),
 }
 
 /// Wrapper around `iroh::EndpointId` implementing `slfdb_core::PeerId`.

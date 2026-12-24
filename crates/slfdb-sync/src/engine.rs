@@ -979,6 +979,11 @@ where
                             break;
                         }
                         let current: HashSet<P> = engine.inner.presence.online_peers().into_iter().collect();
+                        if initialized {
+                            for departed in prev_online.difference(&current) {
+                                engine.on_peer_disconnected(departed);
+                            }
+                        }
                         if !current.is_empty() {
                             engine.inner.reconnect_requested.store(false, Ordering::SeqCst);
                             engine.inner.auto_catchups.fetch_add(1, Ordering::Relaxed);
@@ -995,6 +1000,11 @@ where
                         }
                         let current_vec = engine.inner.presence.online_peers();
                         let current: HashSet<P> = current_vec.iter().cloned().collect();
+                        if initialized {
+                            for departed in prev_online.difference(&current) {
+                                engine.on_peer_disconnected(departed);
+                            }
+                        }
                         let forced = engine.inner.reconnect_requested.swap(false, Ordering::SeqCst);
                         let newly_connected = if initialized {
                             current.iter().any(|p| !prev_online.contains(p))
