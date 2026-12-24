@@ -266,6 +266,20 @@ let custom_cfg = IrohConfig::default()
     .with_relay(RelaySettings::custom_only(["https://relay.example.com"]));
 ```
 
+### Persistent Cluster Identity & 7×24 Auto-Reconnect
+
+Use `IrohTransport::bind_with_store` (backed by `ClusterStateStore` in the device-local `locl:_slfdb/cluster_state` key) so a node keeps its `SecretKey`, `TopicId`, `allowlist`, and known peer addresses across restarts and reconnects automatically without re-pairing:
+
+```rust
+use slfdb::net_iroh::{ClusterStateStore, IrohConfig, IrohTransport};
+
+// Restore prior SecretKey/TopicId/allowlist/known_addrs from locl: (or initialize on first boot)
+let transport = IrohTransport::bind_with_store(IrohConfig::default(), store.clone()).await?;
+// Background tasks handle exponential-backoff reconnect, gossip self-healing,
+// local address change broadcasts, and liveness TTL eviction for stale peers.
+// Call transport.close().await on shutdown for clean task exit.
+```
+
 ## Architecture & Development
 
 <details>

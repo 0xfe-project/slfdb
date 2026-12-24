@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 slfdb-core = { path = "../slfdb-core" }
+slfdb-store = { path = "../slfdb-store" }
 slfdb-sync = { path = "../slfdb-sync" }
 bytes = "1"
 data-encoding = "2"
@@ -21,6 +22,6 @@ tokio-util = "0.7"
 tracing = "0.1"
 
 [dev-dependencies]
-slfdb-store = { path = "../slfdb-store" }
 slfdb-watch = { path = "../slfdb-watch" }
+tempfile = "3"
 y-octo = "0.5"
