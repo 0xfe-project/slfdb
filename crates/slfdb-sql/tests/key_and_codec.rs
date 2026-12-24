@@ -59,9 +59,9 @@ fn t_sql_key_01_fixed_width_ids_no_prefix_collision() {
     let c0 = format_cid(0);
     let c1 = format_cid(1);
     let c16 = format_cid(16);
-    assert_eq!(c0, "0000");
-    assert_eq!(c1, "0001");
-    assert_eq!(c16, "0010");
+    assert_eq!(c0, "00000000");
+    assert_eq!(c1, "00000001");
+    assert_eq!(c16, "00000010");
 
     let k1 = encode_row_key(TableType::Sync, 1, "abc").unwrap();
     let k16 = encode_row_key(TableType::Sync, 16, "abc").unwrap();
@@ -71,7 +71,7 @@ fn t_sql_key_01_fixed_width_ids_no_prefix_collision() {
     assert_eq!(parse_row_key_pk_ord(&k16, 1), None);
 
     let ck = encode_crdt_col_key(1, "pk1", 5).unwrap();
-    assert_eq!(ck.as_str(), "crdt:t/00000001/r/pk1/c/0005");
+    assert_eq!(ck.as_str(), "crdt:t/00000001/r/pk1/c/00000005");
     assert_eq!(parse_crdt_key(&ck, 1), Some(("pk1", 5)));
     assert_eq!(parse_crdt_key(&ck, 16), None);
 }
@@ -329,11 +329,11 @@ async fn t_sql_key_06_crdt_row_presence_marker_all_null_row() {
         .await
         .unwrap();
 
-    // Verify c/0000 presence key exists in KvStore
+    // Verify c/00000000 presence key exists in KvStore
     let all = store.all_synced_records().unwrap();
     assert!(all.iter().any(|r| {
         r.key.prefix() == KeyPrefix::Crdt
-            && r.key.as_str().ends_with(&format!("/c/{:04x}", ROW_PRESENCE_CID))
+            && r.key.as_str().ends_with(&format!("/c/{:08x}", ROW_PRESENCE_CID))
             && !r.value.is_tombstone()
     }));
 

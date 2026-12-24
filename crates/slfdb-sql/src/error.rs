@@ -47,6 +47,18 @@ pub enum SqlError {
     SqlCodec(String),
     #[error("schema conflict: {0}")]
     SchemaConflict(String),
+    #[error("schema version too new for table '{table}': requires reader version {required}, current engine supports {current}")]
+    SchemaVersionTooNew {
+        table: String,
+        required: u32,
+        current: u32,
+    },
+    #[error("destructive DDL blocked on synced table '{table}' ({operation}): {reason}. Call SlfdbSqlEngine::set_allow_destructive_ddl(true) or run PRAGMA allow_destructive_ddl = true to opt in.")]
+    DestructiveDdlBlocked {
+        table: String,
+        operation: String,
+        reason: String,
+    },
     #[error("transaction table type mismatch: active transaction is bound to {expected}, cannot access {found} table '{table}'")]
     TxnTableTypeMismatch {
         expected: String,
@@ -82,6 +94,15 @@ pub enum SqlError {
     StorageFull(String),
     #[error("unsupported SQL feature: {0}")]
     Unsupported(String),
+    #[error("invalid migration: {0}")]
+    InvalidMigration(String),
+    #[error("migration checksum mismatch for v{version} ('{name}'): expected {expected}, actual {actual}")]
+    MigrationChecksumMismatch {
+        version: u64,
+        name: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 impl SqlError {
@@ -145,7 +166,9 @@ impl From<SyncError> for SqlError {
 impl From<datafusion::error::DataFusionError> for SqlError {
     fn from(err: datafusion::error::DataFusionError) -> Self {
         let msg = err.to_string();
-        if msg.contains("Divide by zero")
+        if msg.contains("codec error:") {
+            SqlError::SqlCodec(msg)
+        } else if msg.contains("Divide by zero")
             || msg.contains("divide by zero")
             || msg.contains("Overflow")
             || msg.contains("overflow")

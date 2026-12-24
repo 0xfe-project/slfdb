@@ -175,6 +175,9 @@ impl<P: PeerId> TableProvider for SlfdbTableProvider<P> {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.schema
+            .check_reader_version()
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
         let decode_docs_json = if self.schema.table_type == TableType::Docs {
             if let Some(proj) = projection {
                 let visible_cols: Vec<&SqlColumn> = self.schema.visible_columns().collect();

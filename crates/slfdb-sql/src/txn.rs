@@ -16,7 +16,7 @@ use slfdb_sync::{
 
 use crate::catalog::{CatalogSnapshot, IndexDef, TableSchema};
 use crate::codec::{
-    ColumnId, ROW_PRESENCE_CID, ROW_PRESENCE_VALUE, SqlValue, TableId, TableType,
+    ColumnId, ROW_PRESENCE_CID, ROW_PRESENCE_VALUE, SqlType, SqlValue, TableId, TableType,
     decode_col_value, decode_composite_ord, decode_row_payload, diff_json_to_yjs_update,
     encode_col_value, encode_composite_ord, encode_crdt_col_key, encode_crdt_presence_key,
     encode_index_key, encode_row_key, encode_row_payload, index_prefix, json_to_new_yjs_doc,
@@ -279,6 +279,9 @@ impl LocalSessionLocks {
 pub struct MaterializedRow {
     pub pk_ord: String,
     pub cols: BTreeMap<ColumnId, SqlValue>,
+    /// Unknown (future-schema) columns preserved from packed row payloads (SYNC / LOCL / MEMO)
+    /// so mixed-version rolling upgrades do not silently drop peer columns on UPDATE.
+    pub unknown_cols: BTreeMap<ColumnId, SqlValue>,
     /// For DOCS tables, raw Yjs V1 document bytes when loaded.
     pub raw_doc_bytes: Option<Vec<u8>>,
 }
@@ -290,10 +293,12 @@ pub enum StagedRowOp {
     Upsert {
         /// Full row image for RYOW reads (cid -> SqlValue).
         full_cols: BTreeMap<ColumnId, SqlValue>,
+        /// Preserved unknown-schema columns to write back verbatim on packed row commits.
+        unknown_cols: BTreeMap<ColumnId, SqlValue>,
         /// For CRDT tables: only the columns actually modified in this transaction
         /// (so concurrent updates to other columns are NOT clobbered!).
         dirty_cids: Vec<ColumnId>,
-        /// For CRDT tables: true if this row was freshly inserted (must write c/0000 + all cols).
+        /// For CRDT tables: true if this row was freshly inserted (must write c/00000000 + all cols).
         is_insert: bool,
         /// For DOCS tables: incremental Yjs updates to apply on commit, plus latest full doc for RYOW.
         doc_deltas: Vec<Vec<u8>>,
@@ -471,11 +476,13 @@ impl<'a, P: PeerId> RowReader<'a, P> {
                     StagedRowOp::Delete => Ok(None),
                     StagedRowOp::Upsert {
                         full_cols,
+                        unknown_cols,
                         doc_full,
                         ..
                     } => Ok(Some(MaterializedRow {
                         pk_ord: pk_ord.to_string(),
                         cols: full_cols.clone(),
+                        unknown_cols: unknown_cols.clone(),
                         raw_doc_bytes: doc_full.clone(),
                     })),
                 };
@@ -597,6 +604,7 @@ impl<'a, P: PeerId> RowReader<'a, P> {
                     }
                     StagedRowOp::Upsert {
                         full_cols,
+                        unknown_cols,
                         doc_full,
                         ..
                     } => {
@@ -605,6 +613,7 @@ impl<'a, P: PeerId> RowReader<'a, P> {
                             MaterializedRow {
                                 pk_ord: pk_ord.clone(),
                                 cols: full_cols.clone(),
+                                unknown_cols: unknown_cols.clone(),
                                 raw_doc_bytes: doc_full.clone(),
                             },
                         );
@@ -624,20 +633,29 @@ impl<'a, P: PeerId> RowReader<'a, P> {
     ) -> SqlResult<MaterializedRow> {
         let mut cols = decode_pk_map(schema, pk_ord)?;
         let decoded = decode_row_payload(bytes)?;
-        let stored_map: HashMap<ColumnId, SqlValue> = decoded.into_iter().collect();
+        let mut stored_map: HashMap<ColumnId, SqlValue> = decoded.into_iter().collect();
         for col in &schema.columns {
             if col.is_pk {
+                stored_map.remove(&col.cid);
                 continue;
             }
-            if let Some(v) = stored_map.get(&col.cid) {
-                cols.insert(col.cid, v.clone());
+            if let Some(v) = stored_map.remove(&col.cid) {
+                validate_decoded_col_value(&schema.name, &col.name, col.cid, col.sql_type, &v)?;
+                cols.insert(col.cid, v);
             } else {
                 cols.insert(col.cid, schema.eval_default(col)?);
+            }
+        }
+        let mut unknown_cols = BTreeMap::new();
+        for (cid, val) in stored_map {
+            if !schema.dropped_cids.contains(&cid) {
+                unknown_cols.insert(cid, val);
             }
         }
         Ok(MaterializedRow {
             pk_ord: pk_ord.to_string(),
             cols,
+            unknown_cols,
             raw_doc_bytes: None,
         })
     }
@@ -666,6 +684,7 @@ impl<'a, P: PeerId> RowReader<'a, P> {
         Ok(MaterializedRow {
             pk_ord: pk_ord.to_string(),
             cols,
+            unknown_cols: BTreeMap::new(),
             raw_doc_bytes: Some(doc_bytes.to_vec()),
         })
     }
@@ -705,7 +724,9 @@ impl<'a, P: PeerId> RowReader<'a, P> {
             }
             if let Some(rec) = col_recs.get(&col.cid) {
                 if let Some(bytes) = extract_crdt_live_bytes(rec) {
-                    cols.insert(col.cid, decode_col_value(bytes)?);
+                    let val = decode_col_value(bytes)?;
+                    validate_decoded_col_value(&schema.name, &col.name, col.cid, col.sql_type, &val)?;
+                    cols.insert(col.cid, val);
                 } else {
                     cols.insert(col.cid, SqlValue::Null);
                 }
@@ -717,6 +738,7 @@ impl<'a, P: PeerId> RowReader<'a, P> {
         Ok(Some(MaterializedRow {
             pk_ord: pk_ord.to_string(),
             cols,
+            unknown_cols: BTreeMap::new(),
             raw_doc_bytes: None,
         }))
     }
@@ -762,6 +784,42 @@ fn matches_pk_spec(pk_ord: &str, spec: Option<&PkScanSpec>) -> bool {
             true
         }
     }
+}
+
+fn validate_decoded_col_value(
+    table_name: &str,
+    col_name: &str,
+    cid: ColumnId,
+    expected: SqlType,
+    val: &SqlValue,
+) -> SqlResult<()> {
+    if !val.matches_sql_type(expected) {
+        return Err(SqlError::SqlCodec(format!(
+            "column type mismatch on '{table_name}.{col_name}' (cid={cid:08x}): expected {expected:?}, decoded {val:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn build_packed_payload_cols(
+    schema: &TableSchema,
+    full_cols: &BTreeMap<ColumnId, SqlValue>,
+    unknown_cols: &BTreeMap<ColumnId, SqlValue>,
+) -> Vec<(ColumnId, SqlValue)> {
+    let mut payload_cols: Vec<(ColumnId, SqlValue)> = full_cols
+        .iter()
+        .filter(|(cid, _)| !schema.pk_columns.contains(cid))
+        .map(|(&cid, v)| (cid, v.clone()))
+        .collect();
+    for (&cid, val) in unknown_cols {
+        if !full_cols.contains_key(&cid)
+            && !schema.pk_columns.contains(&cid)
+            && !schema.dropped_cids.contains(&cid)
+        {
+            payload_cols.push((cid, val.clone()));
+        }
+    }
+    payload_cols
 }
 
 fn decode_pk_map(schema: &TableSchema, pk_ord: &str) -> SqlResult<BTreeMap<ColumnId, SqlValue>> {
@@ -876,6 +934,7 @@ pub fn stage_insert<P: PeerId>(
             let doc_bytes = json_to_new_yjs_doc(&json_val, client_id)?;
             StagedRowOp::Upsert {
                 full_cols,
+                unknown_cols: BTreeMap::new(),
                 dirty_cids: vec![json_col.cid],
                 is_insert: true,
                 doc_deltas: vec![doc_bytes.clone()],
@@ -892,6 +951,7 @@ pub fn stage_insert<P: PeerId>(
                 .collect();
             StagedRowOp::Upsert {
                 full_cols,
+                unknown_cols: BTreeMap::new(),
                 dirty_cids,
                 is_insert: true,
                 doc_deltas: Vec::new(),
@@ -900,14 +960,12 @@ pub fn stage_insert<P: PeerId>(
             }
         }
         TableType::Sync | TableType::Locl | TableType::Memo => {
-            let payload_cols: Vec<(ColumnId, SqlValue)> = full_cols
-                .iter()
-                .filter(|(cid, _)| !schema.pk_columns.contains(cid))
-                .map(|(&cid, v)| (cid, v.clone()))
-                .collect();
+            let empty_unknown = BTreeMap::new();
+            let payload_cols = build_packed_payload_cols(schema, &full_cols, &empty_unknown);
             let _ = encode_row_payload(&payload_cols)?;
             StagedRowOp::Upsert {
                 full_cols,
+                unknown_cols: empty_unknown,
                 dirty_cids: Vec::new(),
                 is_insert: true,
                 doc_deltas: Vec::new(),
@@ -917,6 +975,39 @@ pub fn stage_insert<P: PeerId>(
         }
     };
 
+    txn.staged
+        .entry(schema.tid)
+        .or_default()
+        .rows
+        .insert(pk_ord, op);
+    Ok(())
+}
+
+/// Stage a row insert preserving unknown future-schema columns (used when UPDATE mutates a PK).
+pub fn stage_insert_with_unknown<P: PeerId>(
+    peer: &P,
+    schema: &TableSchema,
+    txn: &mut ActiveTxn<P>,
+    pk_ord: String,
+    full_cols: BTreeMap<ColumnId, SqlValue>,
+    unknown_cols: BTreeMap<ColumnId, SqlValue>,
+) -> SqlResult<()> {
+    if unknown_cols.is_empty()
+        || !matches!(schema.table_type, TableType::Sync | TableType::Locl | TableType::Memo)
+    {
+        return stage_insert(peer, schema, txn, pk_ord, full_cols);
+    }
+    let payload_cols = build_packed_payload_cols(schema, &full_cols, &unknown_cols);
+    let _ = encode_row_payload(&payload_cols)?;
+    let op = StagedRowOp::Upsert {
+        full_cols,
+        unknown_cols,
+        dirty_cids: Vec::new(),
+        is_insert: true,
+        doc_deltas: Vec::new(),
+        doc_full: None,
+        doc_recreated: false,
+    };
     txn.staged
         .entry(schema.tid)
         .or_default()
@@ -979,6 +1070,7 @@ pub fn stage_update<P: PeerId>(
             deltas.push(delta);
             StagedRowOp::Upsert {
                 full_cols: new_cols,
+                unknown_cols: BTreeMap::new(),
                 dirty_cids: vec![json_col.cid],
                 is_insert: false,
                 doc_deltas: deltas,
@@ -1002,6 +1094,7 @@ pub fn stage_update<P: PeerId>(
             }
             StagedRowOp::Upsert {
                 full_cols: new_cols,
+                unknown_cols: BTreeMap::new(),
                 dirty_cids: dirty,
                 is_insert,
                 doc_deltas: Vec::new(),
@@ -1010,14 +1103,12 @@ pub fn stage_update<P: PeerId>(
             }
         }
         TableType::Sync | TableType::Locl | TableType::Memo => {
-            let payload_cols: Vec<(ColumnId, SqlValue)> = new_cols
-                .iter()
-                .filter(|(cid, _)| !schema.pk_columns.contains(cid))
-                .map(|(&cid, v)| (cid, v.clone()))
-                .collect();
+            let preserved_unknown = existing.unknown_cols.clone();
+            let payload_cols = build_packed_payload_cols(schema, &new_cols, &preserved_unknown);
             let _ = encode_row_payload(&payload_cols)?;
             StagedRowOp::Upsert {
                 full_cols: new_cols,
+                unknown_cols: preserved_unknown,
                 dirty_cids: Vec::new(),
                 is_insert: false,
                 doc_deltas: Vec::new(),
@@ -1103,12 +1194,12 @@ async fn commit_sync_txn<P: PeerId>(
             let key = encode_row_key(TableType::Sync, *tid, pk_ord)?;
             let kv_val = match op {
                 StagedRowOp::Delete => None,
-                StagedRowOp::Upsert { full_cols, .. } => {
-                    let payload_cols: Vec<(ColumnId, SqlValue)> = full_cols
-                        .iter()
-                        .filter(|(cid, _)| !schema.pk_columns.contains(cid))
-                        .map(|(&cid, v)| (cid, v.clone()))
-                        .collect();
+                StagedRowOp::Upsert {
+                    full_cols,
+                    unknown_cols,
+                    ..
+                } => {
+                    let payload_cols = build_packed_payload_cols(schema, full_cols, unknown_cols);
                     Some(encode_row_payload(&payload_cols)?)
                 }
             };
@@ -1362,12 +1453,13 @@ async fn commit_optimistic_txn<P: PeerId>(
                         StagedRowOp::Delete => {
                             opt.delete_local(key)?;
                         }
-                        StagedRowOp::Upsert { full_cols, .. } => {
-                            let payload_cols: Vec<(ColumnId, SqlValue)> = full_cols
-                                .iter()
-                                .filter(|(cid, _)| !schema.pk_columns.contains(cid))
-                                .map(|(&cid, v)| (cid, v.clone()))
-                                .collect();
+                        StagedRowOp::Upsert {
+                            full_cols,
+                            unknown_cols,
+                            ..
+                        } => {
+                            let payload_cols =
+                                build_packed_payload_cols(schema, full_cols, unknown_cols);
                             opt.put_local(key, encode_row_payload(&payload_cols)?)?;
                         }
                     }
@@ -1378,12 +1470,13 @@ async fn commit_optimistic_txn<P: PeerId>(
                         StagedRowOp::Delete => {
                             opt.delete_memo(key)?;
                         }
-                        StagedRowOp::Upsert { full_cols, .. } => {
-                            let payload_cols: Vec<(ColumnId, SqlValue)> = full_cols
-                                .iter()
-                                .filter(|(cid, _)| !schema.pk_columns.contains(cid))
-                                .map(|(&cid, v)| (cid, v.clone()))
-                                .collect();
+                        StagedRowOp::Upsert {
+                            full_cols,
+                            unknown_cols,
+                            ..
+                        } => {
+                            let payload_cols =
+                                build_packed_payload_cols(schema, full_cols, unknown_cols);
                             opt.put_memo(key, encode_row_payload(&payload_cols)?)?;
                         }
                     }

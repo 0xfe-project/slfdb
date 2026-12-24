@@ -204,6 +204,28 @@ async fn t_sql_ddl_04_lifecycle_and_schema_evolution() {
     );
 
     engine.execute("UPDATE users SET bio = 'secret' WHERE id = 1").await.unwrap();
+
+    // Synced table blocks destructive DDL by default.
+    assert!(matches!(
+        engine.execute("ALTER TABLE users DROP COLUMN bio").await,
+        Err(SqlError::DestructiveDdlBlocked { .. })
+    ));
+    assert!(matches!(
+        engine.execute("ALTER TABLE users RENAME COLUMN name TO full_name").await,
+        Err(SqlError::DestructiveDdlBlocked { .. })
+    ));
+    assert!(matches!(
+        engine.execute("ALTER TABLE users RENAME TO people").await,
+        Err(SqlError::DestructiveDdlBlocked { .. })
+    ));
+    assert!(matches!(
+        engine.execute("DROP TABLE users").await,
+        Err(SqlError::DestructiveDdlBlocked { .. })
+    ));
+
+    // Explicitly opt in to destructive DDL and verify full lifecycle + non-reusable cid isolation.
+    engine.set_allow_destructive_ddl(true);
+
     engine.execute("ALTER TABLE users DROP COLUMN bio").await.unwrap();
     engine.execute("ALTER TABLE users ADD COLUMN bio TEXT").await.unwrap();
     let r2 = engine.execute("SELECT bio FROM users WHERE id = 1").await.unwrap();
