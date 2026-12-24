@@ -94,6 +94,15 @@ pub enum SqlError {
     StorageFull(String),
     #[error("unsupported SQL feature: {0}")]
     Unsupported(String),
+    #[error("invalid migration: {0}")]
+    InvalidMigration(String),
+    #[error("migration checksum mismatch for v{version} ('{name}'): expected {expected}, actual {actual}")]
+    MigrationChecksumMismatch {
+        version: u64,
+        name: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 impl SqlError {
